@@ -1,0 +1,56 @@
+{
+  "components": {
+    "valkey-wasm": {
+      "upstream": "https://github.com/michaelkremenetsky/valkey-wasm",
+      "fork": "https://github.com/coreseekdev/valkey-wasm",
+      "upstream_commit": "60e471dae1e5a37c58bc7a38352c7045c2f1ff3b",
+      "path": "vendor/valkey-wasm",
+      "license": "BSD-3-Clause",
+      "license_files": [
+        "vendor/valkey-wasm/LICENSE",
+        "vendor/valkey-wasm/src/COPYING"
+      ],
+      "local_changes": [
+        "scripts/build.sh: default WASI_SDK=/opt/wasi-sdk instead of author's local macOS path",
+        "scripts/build.sh: add -mllvm -wasm-use-legacy-eh=false for SJLJ TUs (wasi-sdk 35 / LLVM 23 standardized Wasm EH instead of legacy try)"
+      ],
+      "build": {
+        "toolchain": "wasi-sdk 35.0",
+        "sdk_path": "/opt/wasi-sdk",
+        "command": "WASI_SDK=/opt/wasi-sdk bash scripts/build.sh"
+      },
+      "prebuilt": {
+        "path": "vendor/valkey-wasm/prebuilt/valkey.wasm",
+        "sha256": "90f67327d4e8b9ae8ab810e19ca6ba1c78cd9e7c95a9dd6d18f8fa64a74cd729",
+        "size_bytes": 2839583,
+        "version_reported": "Valkey 9.1.1",
+        "smoke_test": "node vendor/valkey-wasm/scripts/smoke-virtual.mjs"
+      }
+    },
+    "pglite": {
+      "upstream": "https://github.com/electric-sql/pglite",
+      "fork": "https://github.com/coreseekdev/pglite",
+      "upstream_git_commit_at_vendor": "4ec58971c51c33df9a379e6cbc9c090ae30e90e6",
+      "source": "npm registry release tarball (contains prebuilt dist/*.wasm, which the git tree does not commit)",
+      "packages": {
+        "@electric-sql/pglite": {
+          "version": "0.6.4",
+          "path": "vendor/pglite",
+          "integrity": "@electric-sql/pglite@0.6.4 | Apache-2.0 | deps: none | versions: 92\nPGlite is a WASM Postgres build packaged into a TypeScript client library that enables you to run Postgres in the browser, Node.js and Bun, with no need to install any other dependencies. It is only 3.7mb gzipped.\nhttps://pglite.dev\n\nkeywords: postgres, sql, database, wasm, client, pglite\n\ndist\n.tarball: https://registry.npmmirror.com/@electric-sql/pglite/-/pglite-0.6.4.tgz\n.shasum: b2a190ff075bdd5c0c581d0747eb105be0d3646a\n.integrity: sha512-iRuBmkwJ0/vjJ9YQDJC1kk5s1eZI+hiNE9bvLXF7FaO0nvLyYc31l4sek+oDmBkBYz8rJp/XK6gg3SnTdNs0vQ==\n.unpackedSize: 27.4 MB\n\nmaintainers:\n- kylemathews <mathews.kyle@gmail.com>\n- icehaunter <icehaunter@gmail.com>\n- thruflo <thruflo+npm@gmail.com>\n- sgwillis <sam.willis@gmail.com>\n\ndist-tags:\nlatest: 0.6.4\nnext: 0.3.0-next.1\n\npublished 5 days ago by GitHub Actions <npm-oidc-no-reply@github.com>",
+          "license": "Apache-2.0",
+          "wasm_sha256": {
+            "dist/pglite.wasm": "c1a3ac5a4d29723133b4fdff6dc8ea7d0e2754dd3820992ca72a525a35cb7ad8",
+            "dist/initdb.wasm": "e2e7561c575ed5793539246d8198235fa98a6354ab5aef085fc1243973bb6a77"
+          }
+        },
+        "@electric-sql/pglite-socket": {
+          "version": "0.3.5",
+          "path": "vendor/pglite-socket",
+          "integrity": "@electric-sql/pglite-socket@0.3.5 | Apache-2.0 | deps: none | versions: 55\nA socket implementation for PGlite enabling remote connections\nhttps://pglite.dev\n\nkeywords: postgres, sql, database, wasm, pglite, socket\n\nbin: pglite-server\n\ndist\n.tarball: https://registry.npmmirror.com/@electric-sql/pglite-socket/-/pglite-socket-0.3.5.tgz\n.shasum: ab8adbd46a54470d6efd38445325a725dd878274\n.integrity: sha512-gJqvTtBGqsrfXXbu/BTzooIbrGhny5uBJYXHQpR00fkTN6GMTy+gMxN70SkSBkJ79vwOM5Kq9RCIjsNLVTOzTg==\n.unpackedSize: 373.3 kB\n\nmaintainers:\n- kylemathews <mathews.kyle@gmail.com>\n- icehaunter <icehaunter@gmail.com>\n- thruflo <thruflo+npm@gmail.com>\n- sgwillis <sam.willis@gmail.com>\n\ndist-tags:\nlatest: 0.3.5\n\npublished 4 days ago by GitHub Actions <npm-oidc-no-reply@github.com>",
+          "license": "Apache-2.0",
+          "browser_note": "dist chunk statically imports 'net' for PGLiteSocketServer; alias/stub 'net' in browser bundler when only using PGLiteSocketHandler"
+        }
+      }
+    }
+  }
+}

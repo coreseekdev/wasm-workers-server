@@ -1,6 +1,10 @@
 target
 *.wasm
 !tests/**/*.wasm
+!vendor/**/prebuilt/*.wasm
+!vendor/pglite/dist/*.wasm
+!vendor/pglite/dist/**/*.wasm
+vendor/valkey-wasm/build/
 examples/*.toml
 .DS_Store
 .wws
