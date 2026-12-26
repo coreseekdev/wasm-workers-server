@@ -7,6 +7,7 @@
 //
 
 mod files;
+pub mod manifest;
 mod route;
 use files::Files;
 use std::path::{Path, PathBuf};

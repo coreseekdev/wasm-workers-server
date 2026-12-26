@@ -220,7 +220,24 @@ impl Worker {
         kv: Option<HashMap<String, String>>,
         vars: &HashMap<String, String>,
     ) -> Result<WasmOutput> {
-        let input = serde_json::to_string(&WasmInput::new(request, body, kv)).unwrap();
+        self.run_with_params(request, body, kv, vars, None).await
+    }
+
+    pub async fn run_with_params(
+        &self,
+        request: &HttpRequest,
+        body: &str,
+        kv: Option<HashMap<String, String>>,
+        vars: &HashMap<String, String>,
+        params_override: Option<HashMap<String, String>>,
+    ) -> Result<WasmOutput> {
+        let input = serde_json::to_string(&WasmInput::new_with_params(
+            request,
+            body,
+            kv,
+            params_override,
+        ))
+        .unwrap();
 
         let mut linker: Linker<Host> = Linker::new(&self.engine);
         let mut component_linker: component::Linker<Host> = component::Linker::new(&self.engine);

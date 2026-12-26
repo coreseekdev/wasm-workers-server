@@ -8,20 +8,17 @@ mod handlers;
 mod lab_assets;
 mod releases;
 
-use actix_files::Files;
 use actix_web::body::{BoxBody, MessageBody};
-use actix_web::dev::{fn_service, Server, ServiceRequest, ServiceResponse};
+use actix_web::dev::{Server, ServiceRequest, ServiceResponse};
 use actix_web::{
     middleware,
     web::{self, Data},
     App, HttpServer,
 };
-use handlers::assets::handle_assets;
-use handlers::not_found::handle_not_found;
 use handlers::worker::handle_worker;
 use lab_assets::lab_service;
 use releases::{config_release_handlers, ReleaseContext};
-use std::{path::PathBuf, sync::Arc, sync::Mutex, sync::RwLock};
+use std::{path::PathBuf, sync::Arc, sync::RwLock};
 use wws_api_manage::config_manage_api_handlers;
 use wws_data_kv::KV;
 use wws_panel::config_panel_handlers;
@@ -148,14 +145,9 @@ pub async fn serve(serve_options: ServeOptions) -> Result<Server> {
     let (hostname, port) = (serve_options.hostname.clone(), serve_options.port);
     let serve_options = serve_options.clone();
 
-    let startup_routes: Vec<String> = serve_options
-        .base_routes
-        .routes
-        .iter()
-        .map(|r| r.actix_path())
-        .collect();
+    wws_router::manifest::init_from_disk(&serve_options.root_path, &serve_options.project_config);
+
     let routes_arc: Arc<RwLock<Routes>> = Arc::new(RwLock::new(serve_options.base_routes.clone()));
-    let prefix = serve_options.base_routes.prefix.clone();
 
     if serve_options.panel == Panel::Enabled {
         let l4_admin = std::net::TcpListener::bind(("127.0.0.1", serve_options.admin_port))
@@ -177,12 +169,10 @@ pub async fn serve(serve_options: ServeOptions) -> Result<Server> {
         let admin_routes = routes_arc.clone();
         let context = ReleaseContext {
             root_path: serve_options.root_path.clone(),
-            prefix,
             project_config: serve_options.project_config.clone(),
             admin_port,
             lab_port,
             business_port: port,
-            store_lock: Arc::new(Mutex::new(())),
             publish_lock: Arc::new(tokio::sync::Mutex::new(())),
         };
 
@@ -236,52 +226,13 @@ pub async fn serve(serve_options: ServeOptions) -> Result<Server> {
         let app_data: Data<AppData> = Data::new(serve_options.clone().into());
         let routes_data: Data<RwLock<Routes>> = Data::from(business_routes.clone());
 
-        let mut app = App::new()
+        App::new()
             .wrap(middleware::Logger::default())
             .wrap(middleware::NormalizePath::trim())
-            .app_data(Data::clone(&app_data))
+            .app_data(app_data)
             .app_data(routes_data)
-            .app_data(Data::clone(&data_connectors));
-
-        for path in &startup_routes {
-            app = app.service(web::resource(path.as_str()).to(handle_worker));
-        }
-
-        // Uploaded workers live under `uploaded/` so newly published paths match
-        // this pre-registered Actix resource without restarting the HTTP server.
-        app = app
-            .service(web::resource("/uploaded").to(handle_worker))
-            .service(web::resource("/uploaded/{tail:.*}").to(handle_worker));
-
-        let static_prefix = if serve_options.base_routes.prefix.is_empty() {
-            "/".to_string()
-        } else {
-            serve_options.base_routes.prefix.clone()
-        };
-
-        let public_dir = app_data.root_path.join("public");
-        if public_dir.exists() {
-            app = app.service(
-                Files::new(&static_prefix, public_dir)
-                    .index_file("index.html")
-                    .default_handler(fn_service(|req: ServiceRequest| async {
-                        let (req, _) = req.into_parts();
-
-                        match handle_assets(&req).await {
-                            Ok(existing_file) => {
-                                let res = existing_file.into_response(&req);
-                                Ok(ServiceResponse::new(req, res))
-                            }
-                            Err(_) => {
-                                let res = handle_not_found(&req).await;
-                                Ok(ServiceResponse::new(req, res))
-                            }
-                        }
-                    })),
-            );
-        }
-
-        app
+            .app_data(Data::clone(&data_connectors))
+            .default_service(web::to(handle_worker))
     })
     .bind(format!("{hostname}:{port}"))
     .map_err(|_| ServeError::InitializeServerError)?;

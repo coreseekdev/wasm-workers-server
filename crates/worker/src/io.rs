@@ -37,11 +37,25 @@ impl<'a> WasmInput<'a> {
         body: &'a str,
         kv: Option<HashMap<String, String>>,
     ) -> Self {
-        let mut params = HashMap::new();
+        Self::new_with_params(request, body, kv, None)
+    }
 
-        for (k, v) in request.match_info().iter() {
-            params.insert(k.to_string(), v.to_string());
-        }
+    pub fn new_with_params(
+        request: &'a HttpRequest,
+        body: &'a str,
+        kv: Option<HashMap<String, String>>,
+        params_override: Option<HashMap<String, String>>,
+    ) -> Self {
+        let params = match params_override {
+            Some(p) => p,
+            None => {
+                let mut params = HashMap::new();
+                for (k, v) in request.match_info().iter() {
+                    params.insert(k.to_string(), v.to_string());
+                }
+                params
+            }
+        };
 
         let url = Self::build_url(request);
 

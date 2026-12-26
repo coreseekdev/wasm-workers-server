@@ -138,7 +138,7 @@ function simpleHash(bytes) {
   return h.toString(16);
 }
 
-function runGuest(wasmBytes, env, request, vars, timeoutMs) {
+function runGuest(wasmBytes, env, request, vars, timeoutMs, extra = {}) {
   return (async () => {
     const worker = await spawnGuest(wasmBytes, env);
     const runId = nextRunId++;
@@ -167,7 +167,13 @@ function runGuest(wasmBytes, env, request, vars, timeoutMs) {
         clearTimeout(timer);
         resolve(msg);
       };
-      worker.postMessage({ type: 'run', runId, request, vars });
+      worker.postMessage({
+        type: 'run',
+        runId,
+        request: { ...request, patterns: extra.patterns || request.patterns || [] },
+        pattern: extra.pattern || request.pattern || '',
+        vars,
+      });
     });
   })();
 }
@@ -229,6 +235,7 @@ window.addEventListener('message', async (ev) => {
         m.request || {},
         m.vars || {},
         timeoutMs,
+        { pattern: m.pattern || '', patterns: m.patterns || [] },
       );
       sendToAdmin({
         type: 'lab:run-result',

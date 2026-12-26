@@ -84,6 +84,56 @@ function makeDbImports() {
   };
 }
 
+function matchUrlPattern(pattern, rawPath) {
+  const normPat = '/' + (pattern || '').trim().replace(/^\/+|\/+$/g, '');
+  const cleanPath = (rawPath || '/').split('?')[0].replace(/\/+$/, '') || '/';
+  const pSegs = cleanPath === '/' ? [] : cleanPath.replace(/^\/+/, '').split('/');
+  const patSegs = normPat === '/' ? [] : normPat.slice(1).split('/');
+  const params = {};
+  let pi = 0;
+  for (let i = 0; i < patSegs.length; i++) {
+    const s = patSegs[i];
+    if (s.startsWith('[[...') && s.endsWith(']]')) {
+      params[s.slice(5, s.length - 2)] = decodeURIComponent(pSegs.slice(pi).join('/'));
+      return params;
+    }
+    if (s.startsWith('[...') && s.endsWith(']')) {
+      if (pSegs.length - pi < 1) return null;
+      params[s.slice(4, s.length - 1)] = decodeURIComponent(pSegs.slice(pi).join('/'));
+      return params;
+    }
+    if (s.startsWith('[') && s.endsWith(']')) {
+      if (pi >= pSegs.length || pSegs[pi] === '') return null;
+      params[s.slice(1, s.length - 1)] = decodeURIComponent(pSegs[pi]);
+      pi++;
+      continue;
+    }
+    if (pSegs[pi] !== s) return null;
+    pi++;
+  }
+  return pi === pSegs.length ? params : null;
+}
+
+function patternKinds(pattern) {
+  const norm = '/' + (pattern || '').replace(/^\/+|\/+$/g, '');
+  if (norm === '/') return [];
+  return norm.slice(1).split('/').map((s) => {
+    if (s.startsWith('[[...')) return 3;
+    if (s.startsWith('[...')) return 2;
+    if (s.startsWith('[')) return 1;
+    return 0;
+  });
+}
+
+function beatsKinds(a, b) {
+  const la = a.length, lb = b.length;
+  const n = Math.min(la, lb);
+  for (let i = 0; i < n; i++) {
+    if (a[i] !== b[i]) return a[i] < b[i];
+  }
+  return la >= lb;
+}
+
 self.onmessage = async (ev) => {
   const m = ev.data || {};
 
@@ -114,13 +164,36 @@ self.onmessage = async (ev) => {
       const url = req.url || `http://127.0.0.1${path.startsWith('/') ? path : '/' + path}`;
       const headers = req.headers || {};
       const body = req.body || '';
+      const candidates = Array.isArray(req.patterns) ? req.patterns.slice() : [];
+      let matchedPattern = null;
+      let patternParams = {};
+      if (m.pattern) {
+        const direct = matchUrlPattern(m.pattern, path);
+        if (direct !== null) {
+          matchedPattern = m.pattern;
+          patternParams = direct;
+        }
+      }
+      if (!matchedPattern && candidates.length) {
+        let bestKinds = null;
+        for (const pat of candidates) {
+          const p = matchUrlPattern(pat, path);
+          if (p === null) continue;
+          const k = patternKinds(pat);
+          if (!bestKinds || beatsKinds(k, bestKinds)) {
+            bestKinds = k;
+            matchedPattern = pat;
+            patternParams = p;
+          }
+        }
+      }
       const inputObj = {
         url,
         method: req.method || 'GET',
         headers,
         body,
         kv: req.kv || {},
-        params: req.params || {},
+        params: req.params && Object.keys(req.params).length ? req.params : patternParams,
       };
       const stdinBytes = encoder.encode(JSON.stringify(inputObj));
       const outChunks = [];
@@ -194,6 +267,7 @@ self.onmessage = async (ev) => {
           bodyBase64: u8ToB64(bodyBytes),
           exitCode,
           stderrText: stderrText.slice(0, 20000),
+          matchedPattern,
           elapsedMs: Math.round(performance.now() - started),
         });
       } catch (parseErr) {

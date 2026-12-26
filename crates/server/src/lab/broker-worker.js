@@ -319,8 +319,7 @@ async function vkExecOnClient(serverFd, bytes, timeoutMs) {
   while (performance.now() < deadline) {
     vkPump();
     const raw = concatChunks(vkClientOut.get(serverFd) || []);
-    const info = respCompleteInfo(raw);
-    if (info.frames >= expected && raw.length > 0) {
+    if (raw.length > 0) {
       // Keep unconsumed trailing bytes (e.g. pub/sub push frames) for future calls.
       const used = findConsumedPrefix(raw, expected);
       if (used > 0) {
