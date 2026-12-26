@@ -270,13 +270,13 @@ function LabAndDeploy() {
       const d = await r.json();
       if (!r.ok || !d.ok) throw new Error(d?.error?.message || `HTTP ${r.status}`);
       await refreshReleases();
-      setSelectedRelease(d.context_hash);
+      setSelectedRelease(d.id || d.staging_id || d.context_hash);
       setStatusMsg(`已上传到 Upload 暂存区（测试用）：${d.version_tag}`);
       if (d.lab_config) {
         const merged = { ...(d.lab_config.default_vars || {}), ...vars };
         setLabEnvText(JSON.stringify(merged, null, 2));
       }
-      setStatusMsg(`已上传到 Upload 暂存区（测试用）：${d.version_tag}（可在下方绑定 pattern 发布）`);
+      setStatusMsg(`已上传到 Upload 暂存区（测试用）：${d.artifact_name}，上下文短哈希 ${d.hash_ref}`);
     } catch (e) {
       setStatusMsg('上传失败：' + e.message);
     } finally {
@@ -516,7 +516,7 @@ function LabAndDeploy() {
             <input style={inputStyle} value={workerName} onChange={(e) => setWorkerName(e.target.value)} />
           </div>
           <div>
-            <label>选择 .wasm 文件（核心模块，始终存为 name-64hash.wasm）</label>
+            <label>选择 .wasm 文件（暂存区按时间戳+随机数命名）</label>
             <input type="file" accept=".wasm" onChange={(e) => setSelectedFile(e.target.files?.[0] || null)} />
           </div>
           <div>
@@ -543,9 +543,14 @@ function LabAndDeploy() {
           <label>选择版本 </label>
           <select style={{ ...inputStyle, maxWidth: 520 }} value={selectedRelease} onChange={(e) => loadReleaseLabConfig(e.target.value)}>
             <option value="">-- 选择已上传版本 --</option>
-            {[...stagingList, ...publishedList].map((r) => (
+            {stagingList.map((r) => (
+              <option key={r.id} value={r.id}>
+                [暂存测试] {r.label} · {r.id}
+              </option>
+            ))}
+            {publishedList.map((r) => (
               <option key={r.context_hash} value={r.context_hash}>
-                [{r.area === 'published' ? '已发布' : '暂存'}] {r.label}-{r.hash_short}…
+                [已发布] {r.version_tag}
               </option>
             ))}
           </select>
@@ -638,7 +643,7 @@ function LabAndDeploy() {
       <div style={cardStyle}>
         <h3 cds-text="section">3. Publish 发布映射（纯文本 Manifest 规则）</h3>
         <p style={{ fontSize: 12, color: '#64748b' }}>
-          规则格式为 <code>&lt;64位hash&gt;&lt;空格或Tab&gt;&lt;pattern&gt;</code>。Publish 会把 Upload 暂存产物复制到发布构件区并覆盖同 pattern 规则；废止通过写入全 0 哈希记录实现。Manifest 文件：<code>{info?.manifest_file || '.wws/manifest.txt'}</code>
+          规则格式为 <code>&lt;hash前缀或全0&gt;&lt;空格或Tab&gt;&lt;pattern&gt;</code>。Hash 默认写 git 风格短前缀（起始 7 位，冲突自动加长直到唯一，最长 64），短哈希是长哈希的前缀；Publish 复制到发布构件区（name-64hash.wasm）并覆盖同 pattern 规则；全 0 哈希记录表示废止。Manifest 文件：<code>{info?.manifest_file || '.wws/manifest.txt'}</code>
         </p>
         <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12, alignItems: 'end' }}>
           <div>
@@ -651,12 +656,12 @@ function LabAndDeploy() {
               <option value="">-- 选择产物 --</option>
               <optgroup label="Upload 暂存区（测试）">
                 {stagingList.map((r) => (
-                  <option key={r.context_hash} value={r.context_hash} title={r.version_tag}>{r.label}-{r.hash_short}… ({r.artifact_name})</option>
+                  <option key={r.id} value={r.id} title={`上下文全哈希 ${r.context_hash}`}>{r.label} · 暂存 {r.id} (短哈希 {r.hash_ref})</option>
                 ))}
               </optgroup>
               <optgroup label="已发布构件区">
                 {publishedList.map((r) => (
-                  <option key={r.context_hash} value={r.context_hash}>{r.label}-{r.hash_short}…</option>
+                  <option key={r.context_hash} value={r.context_hash}>{r.version_tag} (短哈希 {r.hash_ref})</option>
                 ))}
               </optgroup>
             </select>
@@ -681,14 +686,14 @@ function LabAndDeploy() {
 
         <h4>当前生效规则（全 0 哈希 tombstone 记录保留在文件中但不参与路由）</h4>
         <table cds-table="border:row border:outside" style={{ width: '100%', fontSize: 12 }}>
-          <thead><tr><th>URL Pattern</th><th>Manifest 中的 Hash 记录</th><th>状态</th><th>操作</th></tr></thead>
+          <thead><tr><th>URL Pattern</th><th>Manifest 中的 Hash 简写 / 全0</th><th>状态</th><th>操作</th></tr></thead>
           <tbody>
             {manifestRoutes.length === 0 ? (
               <tr><td colSpan={4}>暂无规则</td></tr>
             ) : manifestRoutes.map((r) => (
               <tr key={r.pattern}>
                 <td style={{ fontFamily: 'monospace' }}>{r.pattern}</td>
-                <td style={{ fontFamily: 'monospace' }} title={r.hash}>{r.hash}</td>
+                <td style={{ fontFamily: 'monospace' }} title={r.resolved_hash || r.hash}>{r.hash}{r.version_tag ? ` → ${r.version_tag}` : ''}</td>
                 <td>{r.is_tombstone ? '已废止（全0记录）' : (r.active ? '生效' : '哈希未找到构件')}</td>
                 <td>
                   <button style={{ ...btnSecondary, padding: '3px 8px', marginRight: 4 }} onClick={() => { if (!r.is_tombstone) setSelectedRelease(r.hash); setPattern(r.pattern); }}>载入到编辑器</button>

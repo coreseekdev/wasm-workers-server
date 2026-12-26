@@ -218,9 +218,12 @@ fn sample_url_for_pattern(pattern: &str) -> String {
 }
 
 fn artifact_view(rec: &manifest::ArtifactRecord) -> Value {
+    let short_ref = manifest::unique_ref_for_context_hash(&rec.context_hash);
     json!({
+        "id": rec.id,
         "context_hash": rec.context_hash,
-        "hash_short": rec.hash_short,
+        "hash_short": short_ref,
+        "hash_ref": short_ref,
         "version_tag": rec.version_tag,
         "artifact_name": rec.artifact_file,
         "label": rec.label,
@@ -230,18 +233,38 @@ fn artifact_view(rec: &manifest::ArtifactRecord) -> Value {
     })
 }
 
+fn resolve_token_in_published(
+    token: &str,
+    published: &BTreeMap<String, manifest::ArtifactRecord>,
+) -> Option<String> {
+    if manifest::is_zero_hash(token) {
+        return None;
+    }
+    if published.contains_key(token) {
+        return Some(token.to_string());
+    }
+    let matches: Vec<&String> = published.keys().filter(|h| h.starts_with(token)).collect();
+    if matches.len() == 1 {
+        Some(matches[0].clone())
+    } else {
+        None
+    }
+}
+
 fn manifest_view(ctx: &ReleaseContext) -> Value {
     let rules = manifest::rules_snapshot();
     let published = manifest::published_snapshot();
     let staging = manifest::staging_snapshot();
 
     let mut rules_view = Vec::new();
-    for (pattern, hash) in &rules {
-        let tombstone = manifest::is_zero_hash(hash);
-        let rec = published.get(hash);
+    for (pattern, token) in &rules {
+        let tombstone = manifest::is_zero_hash(token);
+        let resolved_full = resolve_token_in_published(token, &published);
+        let rec = resolved_full.as_ref().and_then(|h| published.get(h));
         rules_view.push(json!({
             "pattern": pattern,
-            "hash": hash,
+            "hash": token,
+            "resolved_hash": resolved_full,
             "is_tombstone": tombstone,
             "active": !tombstone && rec.is_some(),
             "version_tag": rec.map(|r| r.version_tag.clone()),
@@ -368,8 +391,11 @@ async fn upload_worker(ctx: Data<ReleaseContext>, req: Json<UploadRequest>) -> H
 
     HttpResponse::Ok().json(json!({
         "ok": true,
+        "id": rec.id,
+        "staging_id": rec.id,
         "context_hash": rec.context_hash,
-        "hash_short": rec.hash_short,
+        "hash_short": manifest::unique_ref_for_context_hash(&rec.context_hash),
+        "hash_ref": manifest::unique_ref_for_context_hash(&rec.context_hash),
         "version_tag": rec.version_tag,
         "artifact_name": rec.artifact_file,
         "sha256": rec.wasm_sha256,
@@ -459,7 +485,7 @@ async fn bind_common(
     let trimmed = artifact_ref.trim();
 
     // Explicit all-zero hash record deprecates the pattern directly.
-    if manifest::is_zero_hash(trimmed) && trimmed.len() == 64 {
+    if manifest::is_zero_hash(trimmed) {
         match manifest::write_rule_record(&ctx.root_path, pattern, trimmed, &ctx.project_config) {
             Ok(p) => {
                 audit(
@@ -533,10 +559,11 @@ async fn bind_common(
                 "pattern": norm_pattern,
                 "route_url": norm_pattern,
                 "sample_url": sample_url_for_pattern(&norm_pattern),
-                "hash": rec.context_hash,
+                "hash": manifest::rules_snapshot().get(&norm_pattern).cloned().unwrap_or(rec.context_hash.clone()),
                 "artifact": rec.context_hash,
                 "context_hash": rec.context_hash,
-                "hash_short": rec.hash_short,
+                "hash_short": manifest::unique_ref_for_context_hash(&rec.context_hash),
+                "hash_ref": manifest::rules_snapshot().get(&norm_pattern).cloned().unwrap_or(rec.context_hash.clone()),
                 "version_tag": rec.version_tag,
                 "artifact_name": rec.artifact_file,
                 "checks": checks,

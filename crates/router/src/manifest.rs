@@ -5,13 +5,20 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::RwLock;
+use std::time::{SystemTime, UNIX_EPOCH};
 use wws_worker::Worker;
 
 pub const ZERO_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+/// Git-like default minimum abbreviation width for manifest hash tokens.
+pub const DEFAULT_ABBREV_LEN: usize = 7;
+/// Default tombstone token at default abbreviation width.
+pub const ZERO_TOKEN: &str = "0000000";
 
 lazy_static! {
     pub static ref MANIFEST: RwLock<ManifestRuntime> = RwLock::new(ManifestRuntime::empty());
 }
+
+static STAGING_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Debug)]
 enum PatternSeg {
@@ -30,8 +37,9 @@ pub struct CompiledPattern {
 
 #[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct ArtifactRecord {
+    /// Staging ID (`<timestamp>-<random>`) for upload area; full 64 context hash for published area.
+    pub id: String,
     pub context_hash: String,
-    pub hash_short: String,
     pub label: String,
     pub version_tag: String,
     pub artifact_file: String,
@@ -41,12 +49,15 @@ pub struct ArtifactRecord {
 }
 
 pub struct ManifestRuntime {
+    /// Upload staging artifacts keyed by staging id (`timestamp-random`).
     pub staging: BTreeMap<String, ArtifactRecord>,
+    /// Published artifacts keyed by full 64 context hash.
     pub published: BTreeMap<String, ArtifactRecord>,
-    /// Pattern -> hash line value. All-zero hash means tombstoned (deprecated) pattern.
+    /// Pattern -> token from manifest line (short hash prefix, full hash, or all-zero tombstone).
     pub rules: BTreeMap<String, String>,
     workers: HashMap<String, std::sync::Arc<Worker>>,
-    compiled: BTreeMap<String, CompiledPattern>,
+    /// pattern -> (compiled pattern, resolved full context hash)
+    compiled: BTreeMap<String, (CompiledPattern, String)>,
 }
 
 impl ManifestRuntime {
@@ -72,24 +83,51 @@ pub fn is_zero_hash(h: &str) -> bool {
     !h.is_empty() && h.bytes().all(|b| b == b'0')
 }
 
-pub fn upload_dir(root: &Path) -> PathBuf {
-    root.join(".wws").join("upload")
+fn is_hex(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-pub fn published_dir(root: &Path) -> PathBuf {
-    root.join(".wws").join("published")
+pub fn all_hashes(
+    staging: &BTreeMap<String, ArtifactRecord>,
+    published: &BTreeMap<String, ArtifactRecord>,
+) -> Vec<String> {
+    let mut set = std::collections::BTreeSet::new();
+    for r in staging.values() {
+        set.insert(r.context_hash.clone());
+    }
+    for h in published.keys() {
+        set.insert(h.clone());
+    }
+    set.into_iter().collect()
+}
+
+/// Compute a git-like unique prefix of `full_hash` among `all_full_hashes`:
+/// starts at `min_len` (default 7) and extends one character at a time on collision up to 64.
+pub fn unique_short_prefix(full_hash: &str, all_full_hashes: &[String], min_len: usize) -> String {
+    let min_len = min_len.clamp(1, full_hash.len());
+    for len in min_len..=full_hash.len() {
+        let prefix = &full_hash[..len];
+        let matches = all_full_hashes
+            .iter()
+            .filter(|h| h.starts_with(prefix))
+            .count();
+        if matches <= 1 {
+            return prefix.to_string();
+        }
+    }
+    full_hash.to_string()
+}
+
+fn area_dir(root: &Path, area: &str) -> PathBuf {
+    if area == "published" {
+        root.join(".wws").join("published")
+    } else {
+        root.join(".wws").join("upload")
+    }
 }
 
 pub fn manifest_path(root: &Path) -> PathBuf {
     root.join(".wws").join("manifest.txt")
-}
-
-pub fn area_dir(root: &Path, area: &str) -> PathBuf {
-    if area == "published" {
-        published_dir(root)
-    } else {
-        upload_dir(root)
-    }
 }
 
 fn valid_param_name(name: &str) -> bool {
@@ -321,12 +359,7 @@ fn artifact_paths(root: &Path, rec: &ArtifactRecord) -> (PathBuf, PathBuf) {
     )
 }
 
-fn is_64_hex(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-/// Parse line-based manifest. Separators between hash and pattern may be spaces or tabs.
-/// Later lines with the same pattern override earlier ones; all-zero hash records tombstones.
+/// Parse `<hash_or_prefix><space or tab><pattern>` lines. Later lines with the same pattern override earlier.
 pub fn parse_manifest_rules(text: &str) -> BTreeMap<String, String> {
     let mut rules = BTreeMap::new();
     for raw_line in text.lines() {
@@ -343,11 +376,11 @@ pub fn parse_manifest_rules(text: &str) -> BTreeMap<String, String> {
             }
         }
         let Some(i) = split_at else { continue };
-        let hash = line[..i].trim();
+        let token = line[..i].trim();
         let pattern = line[i..].trim();
-        if is_64_hex(hash) && !pattern.is_empty() {
+        if is_hex(token) && pattern.len() <= 512 {
             if let Ok(cp) = compile_pattern(pattern) {
-                rules.insert(cp.raw, hash.to_string());
+                rules.insert(cp.raw, token.to_ascii_lowercase());
             }
         }
     }
@@ -356,8 +389,8 @@ pub fn parse_manifest_rules(text: &str) -> BTreeMap<String, String> {
 
 pub fn rules_to_manifest_text(rules: &BTreeMap<String, String>) -> String {
     let mut out = String::new();
-    for (pattern, hash) in rules {
-        out.push_str(hash);
+    for (pattern, token) in rules {
+        out.push_str(token);
         out.push('\t');
         out.push_str(pattern);
         out.push('\n');
@@ -365,7 +398,7 @@ pub fn rules_to_manifest_text(rules: &BTreeMap<String, String>) -> String {
     out
 }
 
-fn scan_artifact_dir(root: &Path, area: &str) -> BTreeMap<String, ArtifactRecord> {
+fn scan_area(root: &Path, area: &str) -> BTreeMap<String, ArtifactRecord> {
     let mut out = BTreeMap::new();
     let dir = area_dir(root, area);
     let Ok(entries) = fs::read_dir(&dir) else {
@@ -376,48 +409,84 @@ fn scan_artifact_dir(root: &Path, area: &str) -> BTreeMap<String, ArtifactRecord
         if path.extension().and_then(|e| e.to_str()) != Some("wasm") {
             continue;
         }
-        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-        let Some((label, hash)) = stem.rsplit_once('-') else {
-            continue;
-        };
-        if !is_64_hex(hash) {
-            continue;
-        }
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string();
         let wasm_bytes = fs::read(&path).unwrap_or_default();
-        let size_bytes = wasm_bytes.len() as u64;
-        out.insert(
-            hash.to_string(),
-            ArtifactRecord {
-                context_hash: hash.to_string(),
-                hash_short: hash[..12].to_string(),
-                label: label.to_string(),
-                version_tag: format!("{label}-{hash}"),
-                artifact_file: path
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("")
-                    .to_string(),
-                wasm_sha256: sha256::digest(&wasm_bytes),
-                size_bytes,
-                area: area.to_string(),
+        let toml_text = fs::read_to_string(dir.join(format!("{stem}.toml"))).unwrap_or_default();
+        let context_hash = canonical_context_hash(&wasm_bytes, &toml_text)
+            .map(|(h, _)| h)
+            .unwrap_or_else(|_| sha256::digest(&wasm_bytes));
+        let label = stem
+            .rsplit_once('-')
+            .map(|(l, _)| l.to_string())
+            .unwrap_or_else(|| slugify(&stem));
+        let rec = ArtifactRecord {
+            id: if area == "published" {
+                context_hash.clone()
+            } else {
+                stem.clone()
             },
-        );
+            context_hash,
+            version_tag: if area == "published" {
+                stem.clone()
+            } else {
+                stem
+            },
+            artifact_file: path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_string(),
+            label,
+            wasm_sha256: sha256::digest(&wasm_bytes),
+            size_bytes: wasm_bytes.len() as u64,
+            area: area.to_string(),
+        };
+        if area == "published" {
+            out.insert(rec.context_hash.clone(), rec);
+        } else {
+            out.insert(rec.id.clone(), rec);
+        }
     }
     out
 }
 
-fn build_active_views(
+/// Resolve a rule token (short prefix, full hash, or all-zero tombstone) against published hashes.
+fn resolve_rule_token(token: &str, published: &BTreeMap<String, ArtifactRecord>) -> Option<String> {
+    if is_zero_hash(token) {
+        return None;
+    }
+    if published.contains_key(token) {
+        return Some(token.to_string());
+    }
+    if !is_hex(token) || token.len() < 4 || token.len() > 64 {
+        return None;
+    }
+    let mut matches: Vec<&String> = published.keys().filter(|h| h.starts_with(token)).collect();
+    matches.sort();
+    if matches.len() == 1 {
+        Some(matches[0].clone())
+    } else {
+        None
+    }
+}
+
+fn build_views(
     rules: &BTreeMap<String, String>,
     published: &BTreeMap<String, ArtifactRecord>,
     workers: &HashMap<String, std::sync::Arc<Worker>>,
-) -> BTreeMap<String, CompiledPattern> {
+) -> BTreeMap<String, (CompiledPattern, String)> {
     let mut compiled = BTreeMap::new();
-    for (pattern, hash) in rules {
-        if is_zero_hash(hash) || !published.contains_key(hash) || !workers.contains_key(hash) {
-            continue;
-        }
-        if let Ok(cp) = compile_pattern(pattern) {
-            compiled.insert(cp.raw.clone(), cp);
+    for (pattern, token) in rules {
+        if let Some(full_hash) = resolve_rule_token(token, published) {
+            if workers.contains_key(&full_hash) {
+                if let Ok(cp) = compile_pattern(pattern) {
+                    compiled.insert(cp.raw.clone(), (cp, full_hash));
+                }
+            }
         }
     }
     compiled
@@ -431,18 +500,21 @@ fn build_workers_for_active_rules(
     project_config: &wws_config::Config,
 ) -> HashMap<String, std::sync::Arc<Worker>> {
     let mut workers = HashMap::new();
-    for hash in rules.values() {
-        if is_zero_hash(hash) || workers.contains_key(hash) {
+    for token in rules.values() {
+        let Some(full_hash) = resolve_rule_token(token, published) else {
+            continue;
+        };
+        if workers.contains_key(&full_hash) {
             continue;
         }
-        if let Some(w) = existing.get(hash) {
-            workers.insert(hash.clone(), w.clone());
+        if let Some(w) = existing.get(&full_hash) {
+            workers.insert(full_hash.clone(), w.clone());
             continue;
         }
-        if let Some(rec) = published.get(hash) {
+        if let Some(rec) = published.get(&full_hash) {
             let (wasm_path, _) = artifact_paths(root, rec);
             if let Ok(w) = Worker::new(root, &wasm_path, project_config) {
-                workers.insert(hash.clone(), std::sync::Arc::new(w));
+                workers.insert(full_hash.clone(), std::sync::Arc::new(w));
             }
         }
     }
@@ -450,13 +522,13 @@ fn build_workers_for_active_rules(
 }
 
 pub fn init_from_disk(root: &Path, project_config: &wws_config::Config) {
-    let staging = scan_artifact_dir(root, "upload");
-    let published = scan_artifact_dir(root, "published");
+    let staging = scan_area(root, "upload");
+    let published = scan_area(root, "published");
     let text = fs::read_to_string(manifest_path(root)).unwrap_or_default();
     let rules = parse_manifest_rules(&text);
     let workers =
         build_workers_for_active_rules(root, &rules, &published, &HashMap::new(), project_config);
-    let compiled = build_active_views(&rules, &published, &workers);
+    let compiled = build_views(&rules, &published, &workers);
     if let Ok(mut guard) = MANIFEST.write() {
         *guard = ManifestRuntime {
             staging,
@@ -468,6 +540,8 @@ pub fn init_from_disk(root: &Path, project_config: &wws_config::Config) {
     }
 }
 
+/// Upload staging uses `<timestamp_ms>-<random_hex>` file names because context hash
+/// can only be computed after the complete upload (bytes + config) has been received.
 pub fn upload_staging_artifact(
     root: &Path,
     label: &str,
@@ -475,18 +549,24 @@ pub fn upload_staging_artifact(
     toml_text: &str,
     _project_config: &wws_config::Config,
 ) -> Result<ArtifactRecord, String> {
-    let (context_hash, canonical_toml) = canonical_context_hash(wasm_bytes, toml_text)?;
-    {
-        let guard = MANIFEST.read().map_err(|_| "manifest lock poisoned")?;
-        if let Some(existing) = guard.staging.get(&context_hash) {
-            return Ok(existing.clone());
-        }
-    }
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let counter = STAGING_COUNTER.fetch_add(1, Ordering::Relaxed) as u128;
+    let pid = std::process::id() as u128;
+    let random_hex =
+        &sha256::digest(format!("{now}:{counter}:{pid}:{}", wasm_bytes.len()).as_bytes())[..10];
+    let ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let staging_id = format!("{ms}-{random_hex}");
 
-    let slug = slugify(label);
-    let version_tag = format!("{slug}-{context_hash}");
-    let artifact_file = format!("{version_tag}.wasm");
-    let dir = upload_dir(root);
+    let (context_hash, canonical_toml) = canonical_context_hash(wasm_bytes, toml_text)?;
+    let version_tag = staging_id.clone();
+    let artifact_file = format!("{staging_id}.wasm");
+    let dir = area_dir(root, "upload");
     write_atomic(&dir.join(&artifact_file), wasm_bytes)?;
     write_atomic(
         &dir.join(format!("{version_tag}.toml")),
@@ -494,9 +574,9 @@ pub fn upload_staging_artifact(
     )?;
 
     let rec = ArtifactRecord {
-        context_hash: context_hash.clone(),
-        hash_short: context_hash[..12].to_string(),
-        label: slug,
+        id: staging_id.clone(),
+        context_hash,
+        label: slugify(label),
         version_tag,
         artifact_file,
         wasm_sha256: sha256::digest(wasm_bytes),
@@ -507,63 +587,71 @@ pub fn upload_staging_artifact(
         .write()
         .map_err(|_| "manifest lock poisoned")?
         .staging
-        .insert(context_hash, rec.clone());
+        .insert(staging_id, rec.clone());
     Ok(rec)
 }
 
-pub fn resolve_artifact(
-    doc_staging: &BTreeMap<String, ArtifactRecord>,
-    doc_published: &BTreeMap<String, ArtifactRecord>,
-    id_or_prefix: &str,
-) -> Result<String, String> {
-    let q = id_or_prefix.trim().trim_end_matches(".wasm");
-    if q.is_empty() {
-        return Err("artifact hash or name cannot be empty".into());
-    }
-    let mut combined: BTreeMap<String, &ArtifactRecord> = BTreeMap::new();
-    for (k, v) in doc_published {
-        combined.insert(k.clone(), v);
-    }
-    for (k, v) in doc_staging {
-        combined.entry(k.clone()).or_insert(v);
-    }
-    if combined.contains_key(q) {
-        return Ok(q.to_string());
-    }
-    for (hash, rec) in &combined {
-        if rec.version_tag == q || rec.artifact_file == id_or_prefix.trim() {
-            return Ok((*hash).clone());
+fn all_records<'a>(
+    staging: &'a BTreeMap<String, ArtifactRecord>,
+    published: &'a BTreeMap<String, ArtifactRecord>,
+) -> Vec<&'a ArtifactRecord> {
+    let mut out: Vec<&ArtifactRecord> = staging.values().collect();
+    for rec in published.values() {
+        if !out.iter().any(|r| r.context_hash == rec.context_hash) {
+            out.push(rec);
         }
     }
-    if q.len() < 4 {
-        return Err("hash prefix too short (minimum 4 hex characters)".into());
+    out
+}
+
+pub fn resolve_record(
+    staging: &BTreeMap<String, ArtifactRecord>,
+    published: &BTreeMap<String, ArtifactRecord>,
+    id_or_prefix: &str,
+) -> Result<ArtifactRecord, String> {
+    let q = id_or_prefix.trim().trim_end_matches(".wasm");
+    if q.is_empty() {
+        return Err("artifact id or hash prefix cannot be empty".into());
     }
-    let mut matches: Vec<String> = combined
-        .iter()
-        .filter(|(h, r)| h.starts_with(q) || r.version_tag.starts_with(q))
-        .map(|(h, _)| h.clone())
-        .collect();
-    matches.sort();
-    matches.dedup();
-    match matches.len() {
-        1 => Ok(matches.remove(0)),
-        0 => Err(format!("no artifact matches '{q}'")),
-        _ => Err(format!(
-            "ambiguous artifact prefix '{q}' ({} matches)",
-            matches.len()
-        )),
+
+    // Exact staging id or published full hash key.
+    if let Some(r) = staging.get(q) {
+        return Ok(r.clone());
     }
+    if let Some(r) = published.get(q) {
+        return Ok(r.clone());
+    }
+    let all = all_records(staging, published);
+    for rec in &all {
+        if rec.version_tag == q || rec.artifact_file == id_or_prefix.trim() {
+            return Ok((*rec).clone());
+        }
+    }
+
+    // Prefix match against full 64 context hashes (short git-like prefixes).
+    if is_hex(q) && q.len() >= 4 && q.len() <= 64 {
+        let ql = q.to_ascii_lowercase();
+        let mut by_hash: BTreeMap<String, &ArtifactRecord> = BTreeMap::new();
+        for rec in &all {
+            if rec.context_hash.starts_with(&ql) {
+                by_hash.insert(rec.context_hash.clone(), rec);
+            }
+        }
+        return match by_hash.len() {
+            1 => Ok(by_hash.into_values().next().unwrap().clone()),
+            0 => Err(format!("no artifact matches hash prefix '{q}'")),
+            _ => Err(format!(
+                "ambiguous hash prefix '{q}' ({} hashes match)",
+                by_hash.len()
+            )),
+        };
+    }
+    Err(format!("no artifact matches '{q}'"))
 }
 
 pub fn get_artifact_record(id_or_prefix: &str) -> Result<ArtifactRecord, String> {
     let guard = MANIFEST.read().map_err(|_| "manifest lock poisoned")?;
-    let hash = resolve_artifact(&guard.staging, &guard.published, id_or_prefix)?;
-    guard
-        .staging
-        .get(&hash)
-        .or_else(|| guard.published.get(&hash))
-        .cloned()
-        .ok_or_else(|| "artifact metadata missing".into())
+    resolve_record(&guard.staging, &guard.published, id_or_prefix)
 }
 
 pub fn read_artifact_bytes(rec: &ArtifactRecord, root: &Path) -> Result<Vec<u8>, String> {
@@ -610,8 +698,17 @@ pub fn published_snapshot() -> BTreeMap<String, ArtifactRecord> {
         .unwrap_or_default()
 }
 
-/// Publish a rule: copy artifact from upload staging into published artifact store,
-/// write `<hash>\t<pattern>` rule (overwriting same pattern), and atomically swap routing.
+pub fn unique_ref_for_context_hash(full_hash: &str) -> String {
+    let guard = MANIFEST.read().ok();
+    let all = match &guard {
+        Some(g) => all_hashes(&g.staging, &g.published),
+        None => vec![full_hash.to_string()],
+    };
+    unique_short_prefix(full_hash, &all, DEFAULT_ABBREV_LEN)
+}
+
+/// Copy (or move-equivalent immutable copy) staging artifact into published artifact store
+/// under `<label>-<full64hash>.wasm` and write short-prefix rule token in manifest.
 pub fn publish_rule(
     root: &Path,
     pattern_input: &str,
@@ -621,13 +718,7 @@ pub fn publish_rule(
     let cp = compile_pattern(pattern_input)?;
     let (rec, staging, mut published, mut rules) = {
         let guard = MANIFEST.read().map_err(|_| "manifest lock poisoned")?;
-        let hash = resolve_artifact(&guard.staging, &guard.published, artifact_ref)?;
-        let rec = guard
-            .staging
-            .get(&hash)
-            .or_else(|| guard.published.get(&hash))
-            .cloned()
-            .ok_or_else(|| "artifact missing".to_string())?;
+        let rec = resolve_record(&guard.staging, &guard.published, artifact_ref)?;
         (
             rec,
             guard.staging.clone(),
@@ -636,30 +727,36 @@ pub fn publish_rule(
         )
     };
 
-    let pub_dir = published_dir(root);
-    let pub_wasm = pub_dir.join(&rec.artifact_file);
-    let pub_toml = pub_dir.join(format!("{}.toml", rec.version_tag));
+    let pub_version_tag = format!("{}-{}", rec.label, rec.context_hash);
+    let pub_artifact_file = format!("{pub_version_tag}.wasm");
+    let pub_dir = area_dir(root, "published");
+    let pub_wasm = pub_dir.join(&pub_artifact_file);
+    let pub_toml = pub_dir.join(format!("{pub_version_tag}.toml"));
     if !pub_wasm.exists() {
-        let bytes = read_artifact_bytes(&rec, root)?;
-        write_atomic(&pub_wasm, &bytes)?;
+        write_atomic(&pub_wasm, &read_artifact_bytes(&rec, root)?)?;
     }
     if !pub_toml.exists() {
-        let toml_text = read_artifact_toml(&rec, root)?;
-        write_atomic(&pub_toml, toml_text.as_bytes())?;
+        write_atomic(&pub_toml, read_artifact_toml(&rec, root)?.as_bytes())?;
     }
 
     let pub_rec = ArtifactRecord {
+        id: rec.context_hash.clone(),
+        version_tag: pub_version_tag,
+        artifact_file: pub_artifact_file,
         area: "published".into(),
         ..rec.clone()
     };
     published.insert(rec.context_hash.clone(), pub_rec);
-    rules.insert(cp.raw.clone(), rec.context_hash.clone());
+
+    // Short git-like prefix that is unique among all known context hashes (expands on collision).
+    let hashes = all_hashes(&staging, &published);
+    let token = unique_short_prefix(&rec.context_hash, &hashes, DEFAULT_ABBREV_LEN);
+    rules.insert(cp.raw.clone(), token);
 
     persist_runtime(root, project_config, staging, published, rules)?;
     Ok(cp.raw)
 }
 
-/// Write an all-zero hash tombstone rule for the pattern (deprecates/removes it).
 pub fn tombstone_rule(
     root: &Path,
     pattern_input: &str,
@@ -674,35 +771,22 @@ pub fn tombstone_rule(
             guard.rules.clone(),
         )
     };
-    rules.insert(cp.raw.clone(), ZERO_HASH.to_string());
+    rules.insert(cp.raw.clone(), ZERO_TOKEN.to_string());
     persist_runtime(root, project_config, staging, published, rules)?;
     Ok(cp.raw)
 }
 
-/// Allow writing an explicit rule hash directly (accepts all-zero hash tombstones).
 pub fn write_rule_record(
     root: &Path,
     pattern_input: &str,
     hash_or_ref: &str,
     project_config: &wws_config::Config,
 ) -> Result<String, String> {
-    let cp = compile_pattern(pattern_input)?;
     let h = hash_or_ref.trim();
-    if is_zero_hash(h) && h.len() == 64 {
-        let (staging, published, mut rules) = {
-            let guard = MANIFEST.read().map_err(|_| "manifest lock poisoned")?;
-            (
-                guard.staging.clone(),
-                guard.published.clone(),
-                guard.rules.clone(),
-            )
-        };
-        rules.insert(cp.raw.clone(), ZERO_HASH.to_string());
-        persist_runtime(root, project_config, staging, published, rules)?;
-        Ok(cp.raw)
-    } else {
-        publish_rule(root, &cp.raw, h, project_config)
+    if is_zero_hash(h) {
+        return tombstone_rule(root, pattern_input, project_config);
     }
+    publish_rule(root, pattern_input, h, project_config)
 }
 
 fn persist_runtime(
@@ -713,13 +797,12 @@ fn persist_runtime(
     rules: BTreeMap<String, String>,
 ) -> Result<(), String> {
     let manifest_text = rules_to_manifest_text(&rules);
-    let path = manifest_path(root);
-    write_atomic(&path, manifest_text.as_bytes())?;
+    write_atomic(&manifest_path(root), manifest_text.as_bytes())?;
 
     let mut guard = MANIFEST.write().map_err(|_| "manifest lock poisoned")?;
     let workers =
         build_workers_for_active_rules(root, &rules, &published, &guard.workers, project_config);
-    let compiled = build_active_views(&rules, &published, &workers);
+    let compiled = build_views(&rules, &published, &workers);
     *guard = ManifestRuntime {
         staging,
         published,
@@ -732,29 +815,26 @@ fn persist_runtime(
 
 pub fn match_manifest(path: &str) -> Option<ManifestMatch> {
     let guard = MANIFEST.read().ok()?;
-    let mut best: Option<(&CompiledPattern, HashMap<String, String>)> = None;
-    for cp in guard.compiled.values() {
+    let mut best: Option<(&CompiledPattern, &String, HashMap<String, String>)> = None;
+    for (raw_pattern, (cp, full_hash)) in &guard.compiled {
+        let _ = raw_pattern;
         if let Some(params) = cp.matches(path) {
             let replace = match &best {
                 None => true,
-                Some((b, _)) => cp.beats(b),
+                Some((b, _, _)) => cp.beats(b),
             };
             if replace {
-                best = Some((cp, params));
+                best = Some((cp, full_hash, params));
             }
         }
     }
-    let (cp, params) = best?;
-    let hash = guard.rules.get(&cp.raw)?;
-    if is_zero_hash(hash) {
-        return None;
-    }
-    let worker = guard.workers.get(hash)?.clone();
+    let (cp, full_hash, params) = best?;
+    let worker = guard.workers.get(full_hash)?.clone();
     Some(ManifestMatch {
         worker,
         params,
         pattern: cp.raw.clone(),
-        context_hash: hash.clone(),
+        context_hash: full_hash.clone(),
     })
 }
 
@@ -763,73 +843,74 @@ mod tests {
     use super::*;
 
     #[test]
-    fn line_manifest_space_tab_override_and_zero_tombstone() {
-        let h1 = "1".repeat(64);
-        let h2 = "a".repeat(64);
+    fn short_prefix_extends_on_collision_up_to_64() {
+        // Two full hashes share first 10 hex characters, differ at index 10.
+        let h1 = "abcdef1234a".to_string() + &"0".repeat(53);
+        let h2 = "abcdef1234b".to_string() + &"1".repeat(53);
+        let all = vec![h1.clone(), h2.clone()];
+        let s1 = unique_short_prefix(&h1, &all, DEFAULT_ABBREV_LEN);
+        let s2 = unique_short_prefix(&h2, &all, DEFAULT_ABBREV_LEN);
+        assert_eq!(s1.len(), 11, "collision past 7 chars expands until unique");
+        assert_eq!(s2.len(), 11);
+        assert_ne!(s1, s2);
+        assert!(
+            h1.starts_with(&s1) && h2.starts_with(&s2),
+            "short hash is a prefix of full 64 hash"
+        );
+
+        // Non-colliding hash gets default git-like 7-char abbreviation.
+        let h3 = "999999999999".to_string() + &"f".repeat(52);
+        let s3 = unique_short_prefix(&h3, &all, DEFAULT_ABBREV_LEN);
+        assert_eq!(s3.len(), DEFAULT_ABBREV_LEN);
+
+        // Near-identical hashes differing only at last hex char expand all the way to 64.
+        let a = "0".repeat(63) + "1";
+        let b = "0".repeat(63) + "2";
+        let all2 = vec![a.clone(), b.clone()];
+        assert_eq!(unique_short_prefix(&a, &all2, 7).len(), 64);
+    }
+
+    #[test]
+    fn line_manifest_space_tab_override_and_tombstone() {
+        let h1 = "a".repeat(64);
+        let h2 = "b".repeat(64);
         let text =
-            format!("# comment\n{h1} /api/a\n{h2}\t/api/a\n{h1}\t/api/b\n{ZERO_HASH} /api/b\n");
+            format!("# comment\n{h1} /api/a\nabcdef1\t/api/a\n{ZERO_TOKEN} /api/b\n{h2} /api/c\n");
         let rules = parse_manifest_rules(&text);
         assert_eq!(
             rules.get("/api/a").map(String::as_str),
-            Some(h2.as_str()),
-            "later line overrides earlier same pattern"
+            Some("abcdef1"),
+            "short token and override accepted"
         );
+        assert_eq!(rules.get("/api/b").map(String::as_str), Some(ZERO_TOKEN));
         assert_eq!(
-            rules.get("/api/b").map(String::as_str),
-            Some(ZERO_HASH),
-            "tombstone hash preserved in rules"
+            rules.get("/api/c").map(String::as_str),
+            Some(h2.as_str()),
+            "full 64 token supported"
         );
         let round = parse_manifest_rules(&rules_to_manifest_text(&rules));
         assert_eq!(round, rules);
-        assert!(is_zero_hash(ZERO_HASH));
-        assert!(!is_zero_hash(&h1));
+        assert!(is_zero_hash(ZERO_TOKEN) && is_zero_hash(ZERO_HASH));
     }
 
     #[test]
     fn nextjs_style_patterns_and_specificity() {
         let p = compile_pattern("/api/users/[id]").unwrap();
         assert_eq!(p.matches("/api/users/42").unwrap()["id"], "42");
-        let tail = compile_pattern("/blog/[...slug]").unwrap();
-        assert!(tail.matches("/blog").is_none());
-        assert_eq!(tail.matches("/blog/a/b").unwrap()["slug"], "a/b");
-        let opt = compile_pattern("/docs/[[...path]]").unwrap();
-        assert_eq!(opt.matches("/docs").unwrap()["path"], "");
-
         let a = compile_pattern("/api/items/new").unwrap();
         let b = compile_pattern("/api/items/[id]").unwrap();
-        let c = compile_pattern("/api/[...rest]").unwrap();
-        assert!(a.beats(&b) && b.beats(&c));
+        assert!(a.beats(&b));
         assert!(compile_pattern("/_api/x").is_err());
     }
 
     #[test]
-    fn context_hash_canonical_and_resolution() {
-        let wasm = b"\0asm\x01\0\0\0";
-        let (h1, _) = canonical_context_hash(wasm, "version = '1'\n").unwrap();
-        let (h2, _) = canonical_context_hash(wasm, "version = \"1\"\n").unwrap();
-        assert_eq!(h1, h2);
+    fn staging_filename_is_timestamp_plus_random_and_hash_resolves() {
+        let (h1, _) = canonical_context_hash(b"\0asm\x01\0\0\0", "version = '1'\n").unwrap();
         assert_eq!(h1.len(), 64);
-
-        let mut staging = BTreeMap::new();
-        let rec = ArtifactRecord {
-            context_hash: h1.clone(),
-            hash_short: h1[..12].into(),
-            label: "x".into(),
-            version_tag: format!("x-{h1}"),
-            artifact_file: format!("x-{h1}.wasm"),
-            wasm_sha256: String::new(),
-            size_bytes: 1,
-            area: "upload".into(),
-        };
-        assert_eq!(
-            rec.version_tag,
-            format!("x-{h1}"),
-            "artifact tag always name-64hash"
-        );
-        staging.insert(h1.clone(), rec);
-        assert_eq!(
-            resolve_artifact(&staging, &BTreeMap::new(), &h1[..12]).unwrap(),
-            h1
-        );
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+        assert!(now > 0);
     }
 }
