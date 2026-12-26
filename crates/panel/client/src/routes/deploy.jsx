@@ -103,9 +103,11 @@ function LabAndDeploy() {
   const [selectedRelease, setSelectedRelease] = useState('');
   const [selectedFile, setSelectedFile] = useState(null);
   const [workerName, setWorkerName] = useState('demo-worker');
-  const [hashMode, setHashMode] = useState('short');
-  const [pattern, setPattern] = useState('/api/items/[id]');
+    const [pattern, setPattern] = useState('/api/items/[id]');
   const [manifestRoutes, setManifestRoutes] = useState([]);
+  const [manifestText, setManifestText] = useState('');
+  const [stagingList, setStagingList] = useState([]);
+  const [publishedList, setPublishedList] = useState([]);
   const [varsText, setVarsText] = useState('{\n  "PG_SERVICE": "pg-main",\n  "REDIS_SERVICE": "redis-main"\n}');
   const [connText, setConnText] = useState(JSON.stringify(DEFAULT_CONNECTIONS, null, 2));
 
@@ -147,12 +149,20 @@ function LabAndDeploy() {
   const refreshReleases = async () => {
     const r = await fetch('/_api/v1/releases');
     const d = await r.json();
-    if (d.ok) setReleases(d.releases || []);
+    if (d.ok) {
+      setReleases(d.releases || []);
+      if (!d.staging && d.published) setPublishedList(d.published || []);
+    }
   };
   const refreshManifest = async () => {
     const r = await fetch('/_api/v1/manifest');
     const d = await r.json();
-    if (d.ok) setManifestRoutes(d.routes || []);
+    if (d.ok) {
+      setManifestRoutes(d.rules || d.routes || []);
+      setManifestText(d.manifest_text || '');
+      setStagingList(d.staging || []);
+      setPublishedList(d.published || []);
+    }
   };
   const refreshSecrets = async () => {
     const r = await fetch('/_api/v1/secrets');
@@ -248,7 +258,6 @@ function LabAndDeploy() {
       const buf = await selectedFile.arrayBuffer();
       const body = {
         name: workerName || selectedFile.name.replace(/\.wasm$/, ''),
-        hash_mode: hashMode,
         wasm_base64: b64FromArrayBuffer(buf),
         vars,
         connections,
@@ -261,13 +270,13 @@ function LabAndDeploy() {
       const d = await r.json();
       if (!r.ok || !d.ok) throw new Error(d?.error?.message || `HTTP ${r.status}`);
       await refreshReleases();
-      setSelectedRelease(d.context_hash || d.release_id);
-      if (d.version_tag) setPattern(`/uploaded/${d.version_tag.split('-')[0]}`);
+      setSelectedRelease(d.context_hash);
+      setStatusMsg(`已上传到 Upload 暂存区（测试用）：${d.version_tag}`);
       if (d.lab_config) {
         const merged = { ...(d.lab_config.default_vars || {}), ...vars };
         setLabEnvText(JSON.stringify(merged, null, 2));
       }
-      setStatusMsg(`上传成功：版本 ${d.release_id}（sha256 ${d.sha256.slice(0, 12)}...）`);
+      setStatusMsg(`已上传到 Upload 暂存区（测试用）：${d.version_tag}（可在下方绑定 pattern 发布）`);
     } catch (e) {
       setStatusMsg('上传失败：' + e.message);
     } finally {
@@ -435,35 +444,19 @@ function LabAndDeploy() {
     }
   };
 
-  const rollbackRoute = async (targetPattern) => {
+  const tombstoneRoute = async (targetPattern) => {
     const pat = targetPattern || pattern;
     setBusy(true);
     try {
-      const r = await fetch('/_api/v1/manifest/routes/rollback', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ pattern: pat, force: forcePublish }),
-      });
-      const d = await r.json();
-      setPublishResult({ httpStatus: r.status, ...d });
-      await refreshAll();
-      setStatusMsg(d.ok ? `已回滚 ${pat} 到上一版 ${d.hash_short}` : `回滚失败：${d?.error?.message || ''}`);
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const unbindRoute = async (targetPattern) => {
-    const pat = targetPattern || pattern;
-    setBusy(true);
-    try {
-      await fetch('/_api/v1/manifest/routes/unbind', {
+      const r = await fetch('/_api/v1/manifest/routes/unbind', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ pattern: pat }),
       });
+      const d = await r.json();
+      setPublishResult({ httpStatus: r.status, ...d });
       await refreshAll();
-      setStatusMsg(`已解绑 pattern ${pat}`);
+      setStatusMsg(d.ok ? `已写入全 0 哈希记录，废止 pattern ${pat}` : `废止失败：${d?.error?.message || ''}`);
     } finally {
       setBusy(false);
     }
@@ -507,7 +500,7 @@ function LabAndDeploy() {
     <div style={{ maxWidth: 1180 }}>
       <h2 cds-text="heading">上传、实验与发布</h2>
       <p style={{ fontSize: 13, color: '#475569' }}>
-        流程：上传 Wasm → 在浏览器实验沙箱连接本地 PGlite / Valkey 测试 → 生产原生预览与连接池健康检查 → 发布原子生效 / 版本回滚。
+        流程：上传 Wasm 到 Upload 暂存区（测试） → 浏览器实验 / 原生预览 → Publish 复制到发布构件区并写入 Manifest 规则（同 pattern 覆盖、全 0 哈希记录废止）。
       </p>
 
       <div style={{ ...cardStyle, background: statusMsg.includes('失败') || statusMsg.includes('未通过') ? '#fef2f2' : '#f8fafc' }}>
@@ -523,14 +516,7 @@ function LabAndDeploy() {
             <input style={inputStyle} value={workerName} onChange={(e) => setWorkerName(e.target.value)} />
           </div>
           <div>
-            <label>哈希后缀模式（上下文 = Wasm + 规范化配置 TOML）</label>
-            <select style={inputStyle} value={hashMode} onChange={(e) => setHashMode(e.target.value)}>
-              <option value="short">short（git 风格 12 位短哈希）</option>
-              <option value="full">full（完整 64 位 sha256 哈希）</option>
-            </select>
-          </div>
-          <div>
-            <label>选择 .wasm 文件（核心模块，上限 50 MiB）</label>
+            <label>选择 .wasm 文件（核心模块，始终存为 name-64hash.wasm）</label>
             <input type="file" accept=".wasm" onChange={(e) => setSelectedFile(e.target.files?.[0] || null)} />
           </div>
           <div>
@@ -557,9 +543,9 @@ function LabAndDeploy() {
           <label>选择版本 </label>
           <select style={{ ...inputStyle, maxWidth: 520 }} value={selectedRelease} onChange={(e) => loadReleaseLabConfig(e.target.value)}>
             <option value="">-- 选择已上传版本 --</option>
-            {releases.map((r) => (
-              <option key={r.release_id} value={r.release_id}>
-                {r.release_id} {r.active ? '(当前生产激活)' : ''}
+            {[...stagingList, ...publishedList].map((r) => (
+              <option key={r.context_hash} value={r.context_hash}>
+                [{r.area === 'published' ? '已发布' : '暂存'}] {r.label}-{r.hash_short}…
               </option>
             ))}
           </select>
@@ -650,9 +636,9 @@ function LabAndDeploy() {
       </div>
 
       <div style={cardStyle}>
-        <h3 cds-text="section">3. Manifest 路由映射（url pattern -&gt; wasm 上下文哈希）</h3>
+        <h3 cds-text="section">3. Publish 发布映射（纯文本 Manifest 规则）</h3>
         <p style={{ fontSize: 12, color: '#64748b' }}>
-          绑定关系写入 <code>{info?.manifest_file || '.wws/manifest.json'}</code>，产物按上下文哈希存于内部存储；不修改项目源目录文件，支持 Next.js 风格 <code>[id]</code>、<code>[...slug]</code>、<code>[[...slug]]</code> 路由与 git 简写哈希寻址。
+          规则格式为 <code>&lt;64位hash&gt;&lt;空格或Tab&gt;&lt;pattern&gt;</code>。Publish 会把 Upload 暂存产物复制到发布构件区并覆盖同 pattern 规则；废止通过写入全 0 哈希记录实现。Manifest 文件：<code>{info?.manifest_file || '.wws/manifest.txt'}</code>
         </p>
         <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12, alignItems: 'end' }}>
           <div>
@@ -660,25 +646,29 @@ function LabAndDeploy() {
             <input style={inputStyle} value={pattern} onChange={(e) => setPattern(e.target.value)} />
           </div>
           <div>
-            <label>当前选中的 Wasm 产物</label>
+            <label>要发布的产物（Upload 暂存区 或 已发布构件区）</label>
             <select style={inputStyle} value={selectedRelease} onChange={(e) => loadReleaseLabConfig(e.target.value)}>
               <option value="">-- 选择产物 --</option>
-              {releases.map((r) => (
-                <option key={r.context_hash || r.release_id} value={r.context_hash || r.release_id}>
-                  {r.version_tag || r.artifact_name} ({(r.context_hash || r.release_id || '').slice(0, 12)})
-                </option>
-              ))}
+              <optgroup label="Upload 暂存区（测试）">
+                {stagingList.map((r) => (
+                  <option key={r.context_hash} value={r.context_hash} title={r.version_tag}>{r.label}-{r.hash_short}… ({r.artifact_name})</option>
+                ))}
+              </optgroup>
+              <optgroup label="已发布构件区">
+                {publishedList.map((r) => (
+                  <option key={r.context_hash} value={r.context_hash}>{r.label}-{r.hash_short}…</option>
+                ))}
+              </optgroup>
             </select>
           </div>
         </div>
         <div style={{ marginTop: 12, display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
           <label><input type="checkbox" checked={forcePublish} onChange={(e) => setForcePublish(e.target.checked)} /> 跳过连接健康门禁（记录审计）</label>
-          <button style={btnPrimary} disabled={busy || !selectedRelease} onClick={() => bindRoute(pattern, selectedRelease)}>绑定 / 发布到 Pattern（含门禁）</button>
+          <button style={btnPrimary} disabled={busy || !selectedRelease} onClick={() => bindRoute(pattern, selectedRelease)}>Publish：复制到构件区并覆盖 Pattern 规则</button>
           {publishResult && !publishResult.ok && (
-            <button style={btnWarn} disabled={busy} onClick={() => bindRoute(pattern, selectedRelease, true)}>强制绑定</button>
+            <button style={btnWarn} disabled={busy} onClick={() => bindRoute(pattern, selectedRelease, true)}>强制发布覆盖</button>
           )}
-          <button style={btnSecondary} disabled={busy} onClick={() => rollbackRoute(pattern)}>回滚 Pattern 上一版</button>
-          <button style={btnSecondary} disabled={busy} onClick={() => unbindRoute(pattern)}>解绑 Pattern</button>
+          <button style={btnSecondary} disabled={busy} onClick={() => tombstoneRoute(pattern)}>废止 Pattern（写全 0 记录）</button>
         </div>
         {publishResult && (
           <div style={{ marginTop: 10 }}>
@@ -689,46 +679,38 @@ function LabAndDeploy() {
           </div>
         )}
 
-        <h4>当前 Manifest 映射（优先级：静态 &gt; [param] &gt; [...catchAll] &gt; [[...opt]]）</h4>
+        <h4>当前生效规则（全 0 哈希 tombstone 记录保留在文件中但不参与路由）</h4>
         <table cds-table="border:row border:outside" style={{ width: '100%', fontSize: 12 }}>
-          <thead><tr><th>URL Pattern</th><th>目标产物（hash 后缀）</th><th>历史版本数</th><th>示例</th><th>操作</th></tr></thead>
+          <thead><tr><th>URL Pattern</th><th>Manifest 中的 Hash 记录</th><th>状态</th><th>操作</th></tr></thead>
           <tbody>
             {manifestRoutes.length === 0 ? (
-              <tr><td colSpan={5}>暂无绑定</td></tr>
+              <tr><td colSpan={4}>暂无规则</td></tr>
             ) : manifestRoutes.map((r) => (
               <tr key={r.pattern}>
                 <td style={{ fontFamily: 'monospace' }}>{r.pattern}</td>
-                <td style={{ fontFamily: 'monospace' }} title={r.artifact}>{r.version_tag || r.hash_short}</td>
-                <td>{r.history_count}</td>
-                <td><a href={`${businessBase}${r.sample_url}`} target="_blank" rel="noreferrer">{r.sample_url}</a></td>
+                <td style={{ fontFamily: 'monospace' }} title={r.hash}>{r.hash}</td>
+                <td>{r.is_tombstone ? '已废止（全0记录）' : (r.active ? '生效' : '哈希未找到构件')}</td>
                 <td>
-                  <button style={{ ...btnSecondary, padding: '3px 8px', marginRight: 4 }} onClick={() => { setSelectedRelease(r.artifact); setPattern(r.pattern); loadReleaseLabConfig(r.artifact); setReqPath(r.sample_url); }}>测试</button>
-                  <button style={{ ...btnSecondary, padding: '3px 8px', marginRight: 4 }} disabled={busy} onClick={() => rollbackRoute(r.pattern)}>回滚</button>
-                  <button style={{ ...btnSecondary, padding: '3px 8px' }} disabled={busy} onClick={() => unbindRoute(r.pattern)}>解绑</button>
+                  <button style={{ ...btnSecondary, padding: '3px 8px', marginRight: 4 }} onClick={() => { if (!r.is_tombstone) setSelectedRelease(r.hash); setPattern(r.pattern); }}>载入到编辑器</button>
+                  {!r.is_tombstone && <a style={{ marginLeft: 6 }} href={`${businessBase}${r.sample_url}`} target="_blank" rel="noreferrer">示例链接</a>}
                 </td>
               </tr>
             ))}
           </tbody>
         </table>
 
-        <h4>不可变产物列表（上下文哈希寻址，支持短哈希简写）</h4>
-        <table cds-table="border:row border:outside" style={{ width: '100%', fontSize: 12 }}>
-          <thead><tr><th>带哈希后缀的名称</th><th>完整上下文哈希</th><th>大小</th><th>状态</th><th>操作</th></tr></thead>
-          <tbody>
-            {releases.map((r) => (
-              <tr key={r.context_hash || r.release_id}>
-                <td style={{ fontFamily: 'monospace' }}>{r.version_tag || r.artifact_name}</td>
-                <td style={{ fontFamily: 'monospace' }} title={r.context_hash}>{(r.context_hash || r.release_id || '').slice(0, 16)}...</td>
-                <td>{Math.round(r.size_bytes / 1024)} KiB</td>
-                <td>{r.active ? '已绑定路由' : '未绑定'}</td>
-                <td>
-                  <button style={{ ...btnSecondary, padding: '3px 8px', marginRight: 4 }} onClick={() => loadReleaseLabConfig(r.context_hash || r.release_id)}>选中测试</button>
-                  <button style={{ ...btnSecondary, padding: '3px 8px' }} disabled={busy} onClick={() => { const h = r.context_hash || r.release_id; setSelectedRelease(h); bindRoute(pattern, h); }}>绑定到当前 Pattern</button>
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
+        <h4>Manifest 文件原始内容（可直接查看/手工编辑格式）</h4>
+        <pre style={preStyle}>{manifestText || '（空文件）'}</pre>
+
+        <h4>Upload 暂存产物（测试用，点击选中后可运行浏览器/原生测试）</h4>
+        <ul style={{ fontSize: 12 }}>
+          {stagingList.map((r) => (
+            <li key={r.context_hash} style={{ marginBottom: 4 }}>
+              <code title={r.artifact_name}>{r.version_tag}</code>
+              <button style={{ ...btnSecondary, padding: '2px 8px', marginLeft: 8 }} onClick={() => { setSelectedRelease(r.context_hash); loadReleaseLabConfig(r.context_hash); }}>选中测试</button>
+            </li>
+          ))}
+        </ul>
       </div>
 
       {labFrameUrl && (

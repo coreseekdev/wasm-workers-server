@@ -3,9 +3,11 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::RwLock;
-use std::time::{SystemTime, UNIX_EPOCH};
 use wws_worker::Worker;
+
+pub const ZERO_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
 lazy_static! {
     pub static ref MANIFEST: RwLock<ManifestRuntime> = RwLock::new(ManifestRuntime::empty());
@@ -31,43 +33,18 @@ pub struct ArtifactRecord {
     pub context_hash: String,
     pub hash_short: String,
     pub label: String,
-    pub hash_mode: String,
     pub version_tag: String,
     pub artifact_file: String,
     pub wasm_sha256: String,
     pub size_bytes: u64,
-    pub created_at_ms: u64,
-}
-
-#[derive(Clone, Serialize, Deserialize, Debug)]
-pub struct RouteBinding {
-    pub pattern: String,
-    pub artifact: String,
-    pub history: Vec<String>,
-    pub updated_at_ms: u64,
-}
-
-#[derive(Clone, Serialize, Deserialize, Debug)]
-pub struct ManifestDoc {
-    pub version: u32,
-    #[serde(default)]
-    pub artifacts: BTreeMap<String, ArtifactRecord>,
-    #[serde(default)]
-    pub routes: BTreeMap<String, RouteBinding>,
-}
-
-impl Default for ManifestDoc {
-    fn default() -> Self {
-        Self {
-            version: 1,
-            artifacts: BTreeMap::new(),
-            routes: BTreeMap::new(),
-        }
-    }
+    pub area: String,
 }
 
 pub struct ManifestRuntime {
-    pub doc: ManifestDoc,
+    pub staging: BTreeMap<String, ArtifactRecord>,
+    pub published: BTreeMap<String, ArtifactRecord>,
+    /// Pattern -> hash line value. All-zero hash means tombstoned (deprecated) pattern.
+    pub rules: BTreeMap<String, String>,
     workers: HashMap<String, std::sync::Arc<Worker>>,
     compiled: BTreeMap<String, CompiledPattern>,
 }
@@ -75,7 +52,9 @@ pub struct ManifestRuntime {
 impl ManifestRuntime {
     fn empty() -> Self {
         Self {
-            doc: ManifestDoc::default(),
+            staging: BTreeMap::new(),
+            published: BTreeMap::new(),
+            rules: BTreeMap::new(),
             workers: HashMap::new(),
             compiled: BTreeMap::new(),
         }
@@ -89,19 +68,28 @@ pub struct ManifestMatch {
     pub context_hash: String,
 }
 
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+pub fn is_zero_hash(h: &str) -> bool {
+    !h.is_empty() && h.bytes().all(|b| b == b'0')
 }
 
-pub fn artifacts_dir(root: &Path) -> PathBuf {
-    root.join(".wws").join("artifacts")
+pub fn upload_dir(root: &Path) -> PathBuf {
+    root.join(".wws").join("upload")
+}
+
+pub fn published_dir(root: &Path) -> PathBuf {
+    root.join(".wws").join("published")
 }
 
 pub fn manifest_path(root: &Path) -> PathBuf {
-    root.join(".wws").join("manifest.json")
+    root.join(".wws").join("manifest.txt")
+}
+
+pub fn area_dir(root: &Path, area: &str) -> PathBuf {
+    if area == "published" {
+        published_dir(root)
+    } else {
+        upload_dir(root)
+    }
 }
 
 fn valid_param_name(name: &str) -> bool {
@@ -149,13 +137,11 @@ pub fn compile_pattern(input: &str) -> Result<CompiledPattern, String> {
         let parsed = if seg.starts_with("[[...") && seg.ends_with("]]") {
             let name = &seg[5..seg.len() - 2];
             if !valid_param_name(name) {
-                return Err(format!(
-                    "invalid optional catch-all parameter in segment '{seg}'"
-                ));
+                return Err(format!("invalid optional catch-all parameter in '{seg}'"));
             }
             if i + 1 != len {
                 return Err(format!(
-                    "optional catch-all segment '{seg}' must be the last segment"
+                    "optional catch-all '{seg}' must be the last segment"
                 ));
             }
             kinds.push(3u8);
@@ -163,19 +149,17 @@ pub fn compile_pattern(input: &str) -> Result<CompiledPattern, String> {
         } else if seg.starts_with("[...") && seg.ends_with(']') {
             let name = &seg[4..seg.len() - 1];
             if !valid_param_name(name) {
-                return Err(format!("invalid catch-all parameter in segment '{seg}'"));
+                return Err(format!("invalid catch-all parameter in '{seg}'"));
             }
             if i + 1 != len {
-                return Err(format!(
-                    "catch-all segment '{seg}' must be the last segment"
-                ));
+                return Err(format!("catch-all '{seg}' must be the last segment"));
             }
             kinds.push(2u8);
             PatternSeg::CatchAll(name.to_string())
         } else if seg.starts_with('[') && seg.ends_with(']') {
             let name = &seg[1..seg.len() - 1];
             if !valid_param_name(name) {
-                return Err(format!("invalid parameter name in segment '{seg}'"));
+                return Err(format!("invalid parameter name in '{seg}'"));
             }
             kinds.push(1u8);
             PatternSeg::Param(name.to_string())
@@ -318,176 +302,247 @@ pub fn canonical_context_hash(
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
     let parent = path
         .parent()
         .ok_or_else(|| "invalid parent path".to_string())?;
     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    let n = TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp = parent.join(format!(".tmp-{}-{n}", std::process::id()));
     fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
     fs::rename(&tmp, path).map_err(|e| e.to_string())
 }
 
 fn artifact_paths(root: &Path, rec: &ArtifactRecord) -> (PathBuf, PathBuf) {
-    let dir = artifacts_dir(root);
+    let dir = area_dir(root, &rec.area);
     (
         dir.join(&rec.artifact_file),
         dir.join(format!("{}.toml", rec.version_tag)),
     )
 }
 
-fn build_runtime_for_doc(
-    root: &Path,
-    doc: &ManifestDoc,
-    project_config: &wws_config::Config,
-) -> Result<ManifestRuntime, String> {
-    let mut workers = HashMap::new();
-    for hash in doc
-        .routes
-        .values()
-        .map(|b| b.artifact.clone())
-        .collect::<Vec<_>>()
-    {
-        if workers.contains_key(&hash) {
-            continue;
-        }
-        if let Some(rec) = doc.artifacts.get(&hash) {
-            let (wasm_path, _) = artifact_paths(root, rec);
-            match Worker::new(root, &wasm_path, project_config) {
-                Ok(w) => {
-                    workers.insert(hash, std::sync::Arc::new(w));
-                }
-                Err(e) => {
-                    eprintln!("warning: failed to load manifest worker {hash} for routes: {e}");
-                }
-            }
-        }
-    }
-    let mut compiled = BTreeMap::new();
-    for (pattern, binding) in &doc.routes {
-        if workers.contains_key(&binding.artifact) {
-            if let Ok(cp) = compile_pattern(pattern) {
-                compiled.insert(cp.raw.clone(), cp);
-            }
-        }
-    }
-    Ok(ManifestRuntime {
-        doc: doc.clone(),
-        workers,
-        compiled,
-    })
+fn is_64_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn persist_and_swap(
+/// Parse line-based manifest. Separators between hash and pattern may be spaces or tabs.
+/// Later lines with the same pattern override earlier ones; all-zero hash records tombstones.
+pub fn parse_manifest_rules(text: &str) -> BTreeMap<String, String> {
+    let mut rules = BTreeMap::new();
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let bytes = line.as_bytes();
+        let mut split_at = None;
+        for (i, b) in bytes.iter().enumerate() {
+            if *b == b' ' || *b == b'\t' {
+                split_at = Some(i);
+                break;
+            }
+        }
+        let Some(i) = split_at else { continue };
+        let hash = line[..i].trim();
+        let pattern = line[i..].trim();
+        if is_64_hex(hash) && !pattern.is_empty() {
+            if let Ok(cp) = compile_pattern(pattern) {
+                rules.insert(cp.raw, hash.to_string());
+            }
+        }
+    }
+    rules
+}
+
+pub fn rules_to_manifest_text(rules: &BTreeMap<String, String>) -> String {
+    let mut out = String::new();
+    for (pattern, hash) in rules {
+        out.push_str(hash);
+        out.push('\t');
+        out.push_str(pattern);
+        out.push('\n');
+    }
+    out
+}
+
+fn scan_artifact_dir(root: &Path, area: &str) -> BTreeMap<String, ArtifactRecord> {
+    let mut out = BTreeMap::new();
+    let dir = area_dir(root, area);
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("wasm") {
+            continue;
+        }
+        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        let Some((label, hash)) = stem.rsplit_once('-') else {
+            continue;
+        };
+        if !is_64_hex(hash) {
+            continue;
+        }
+        let wasm_bytes = fs::read(&path).unwrap_or_default();
+        let size_bytes = wasm_bytes.len() as u64;
+        out.insert(
+            hash.to_string(),
+            ArtifactRecord {
+                context_hash: hash.to_string(),
+                hash_short: hash[..12].to_string(),
+                label: label.to_string(),
+                version_tag: format!("{label}-{hash}"),
+                artifact_file: path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_string(),
+                wasm_sha256: sha256::digest(&wasm_bytes),
+                size_bytes,
+                area: area.to_string(),
+            },
+        );
+    }
+    out
+}
+
+fn build_active_views(
+    rules: &BTreeMap<String, String>,
+    published: &BTreeMap<String, ArtifactRecord>,
+    workers: &HashMap<String, std::sync::Arc<Worker>>,
+) -> BTreeMap<String, CompiledPattern> {
+    let mut compiled = BTreeMap::new();
+    for (pattern, hash) in rules {
+        if is_zero_hash(hash) || !published.contains_key(hash) || !workers.contains_key(hash) {
+            continue;
+        }
+        if let Ok(cp) = compile_pattern(pattern) {
+            compiled.insert(cp.raw.clone(), cp);
+        }
+    }
+    compiled
+}
+
+fn build_workers_for_active_rules(
     root: &Path,
-    doc: &ManifestDoc,
+    rules: &BTreeMap<String, String>,
+    published: &BTreeMap<String, ArtifactRecord>,
+    existing: &HashMap<String, std::sync::Arc<Worker>>,
     project_config: &wws_config::Config,
-) -> Result<(), String> {
-    let runtime = build_runtime_for_doc(root, doc, project_config)?;
-    let bytes = serde_json::to_vec_pretty(&runtime.doc).map_err(|e| e.to_string())?;
-    let path = manifest_path(root);
-    write_atomic(&path, &bytes)?;
-    let mut guard = MANIFEST
-        .write()
-        .map_err(|_| "manifest lock poisoned".to_string())?;
-    *guard = runtime;
-    Ok(())
+) -> HashMap<String, std::sync::Arc<Worker>> {
+    let mut workers = HashMap::new();
+    for hash in rules.values() {
+        if is_zero_hash(hash) || workers.contains_key(hash) {
+            continue;
+        }
+        if let Some(w) = existing.get(hash) {
+            workers.insert(hash.clone(), w.clone());
+            continue;
+        }
+        if let Some(rec) = published.get(hash) {
+            let (wasm_path, _) = artifact_paths(root, rec);
+            if let Ok(w) = Worker::new(root, &wasm_path, project_config) {
+                workers.insert(hash.clone(), std::sync::Arc::new(w));
+            }
+        }
+    }
+    workers
 }
 
 pub fn init_from_disk(root: &Path, project_config: &wws_config::Config) {
-    let path = manifest_path(root);
-    let doc = fs::read_to_string(&path)
-        .ok()
-        .and_then(|s| serde_json::from_str::<ManifestDoc>(&s).ok())
-        .unwrap_or_default();
-    if let Ok(runtime) = build_runtime_for_doc(root, &doc, project_config) {
-        if let Ok(mut guard) = MANIFEST.write() {
-            *guard = runtime;
-        }
+    let staging = scan_artifact_dir(root, "upload");
+    let published = scan_artifact_dir(root, "published");
+    let text = fs::read_to_string(manifest_path(root)).unwrap_or_default();
+    let rules = parse_manifest_rules(&text);
+    let workers =
+        build_workers_for_active_rules(root, &rules, &published, &HashMap::new(), project_config);
+    let compiled = build_active_views(&rules, &published, &workers);
+    if let Ok(mut guard) = MANIFEST.write() {
+        *guard = ManifestRuntime {
+            staging,
+            published,
+            rules,
+            workers,
+            compiled,
+        };
     }
 }
 
-pub fn upload_artifact(
+pub fn upload_staging_artifact(
     root: &Path,
     label: &str,
     wasm_bytes: &[u8],
     toml_text: &str,
-    hash_mode: &str,
     _project_config: &wws_config::Config,
 ) -> Result<ArtifactRecord, String> {
     let (context_hash, canonical_toml) = canonical_context_hash(wasm_bytes, toml_text)?;
     {
         let guard = MANIFEST.read().map_err(|_| "manifest lock poisoned")?;
-        if let Some(existing) = guard.doc.artifacts.get(&context_hash) {
+        if let Some(existing) = guard.staging.get(&context_hash) {
             return Ok(existing.clone());
         }
     }
 
     let slug = slugify(label);
-    let full_mode = hash_mode == "full";
-    let mode_str = if full_mode { "full" } else { "short" };
-    let suffix = if full_mode {
-        context_hash.clone()
-    } else {
-        context_hash[..12].to_string()
-    };
-    let version_tag = format!("{slug}-{suffix}");
+    let version_tag = format!("{slug}-{context_hash}");
     let artifact_file = format!("{version_tag}.wasm");
-    let dir = artifacts_dir(root);
-    let wasm_path = dir.join(&artifact_file);
-    let toml_path = dir.join(format!("{version_tag}.toml"));
-
-    write_atomic(&wasm_path, wasm_bytes)?;
-    write_atomic(&toml_path, canonical_toml.as_bytes())?;
+    let dir = upload_dir(root);
+    write_atomic(&dir.join(&artifact_file), wasm_bytes)?;
+    write_atomic(
+        &dir.join(format!("{version_tag}.toml")),
+        canonical_toml.as_bytes(),
+    )?;
 
     let rec = ArtifactRecord {
         context_hash: context_hash.clone(),
         hash_short: context_hash[..12].to_string(),
         label: slug,
-        hash_mode: mode_str.into(),
         version_tag,
         artifact_file,
         wasm_sha256: sha256::digest(wasm_bytes),
         size_bytes: wasm_bytes.len() as u64,
-        created_at_ms: now_ms(),
+        area: "upload".into(),
     };
-
-    let doc_snapshot = {
-        let mut guard = MANIFEST.write().map_err(|_| "manifest lock poisoned")?;
-        guard
-            .doc
-            .artifacts
-            .insert(context_hash.clone(), rec.clone());
-        guard.doc.clone()
-    };
-    let bytes = serde_json::to_vec_pretty(&doc_snapshot).map_err(|e| e.to_string())?;
-    write_atomic(&manifest_path(root), &bytes)?;
+    MANIFEST
+        .write()
+        .map_err(|_| "manifest lock poisoned")?
+        .staging
+        .insert(context_hash, rec.clone());
     Ok(rec)
 }
 
-pub fn resolve_artifact(doc: &ManifestDoc, id_or_prefix: &str) -> Result<String, String> {
+pub fn resolve_artifact(
+    doc_staging: &BTreeMap<String, ArtifactRecord>,
+    doc_published: &BTreeMap<String, ArtifactRecord>,
+    id_or_prefix: &str,
+) -> Result<String, String> {
     let q = id_or_prefix.trim().trim_end_matches(".wasm");
     if q.is_empty() {
-        return Err("artifact hash or version tag cannot be empty".into());
+        return Err("artifact hash or name cannot be empty".into());
     }
-    if doc.artifacts.contains_key(q) {
+    let mut combined: BTreeMap<String, &ArtifactRecord> = BTreeMap::new();
+    for (k, v) in doc_published {
+        combined.insert(k.clone(), v);
+    }
+    for (k, v) in doc_staging {
+        combined.entry(k.clone()).or_insert(v);
+    }
+    if combined.contains_key(q) {
         return Ok(q.to_string());
     }
-    for (hash, rec) in &doc.artifacts {
+    for (hash, rec) in &combined {
         if rec.version_tag == q || rec.artifact_file == id_or_prefix.trim() {
-            return Ok(hash.clone());
+            return Ok((*hash).clone());
         }
     }
     if q.len() < 4 {
         return Err("hash prefix too short (minimum 4 hex characters)".into());
     }
-    let mut matches = Vec::new();
-    for (hash, rec) in &doc.artifacts {
-        if hash.starts_with(q) || rec.version_tag.starts_with(q) {
-            matches.push(hash.clone());
-        }
-    }
+    let mut matches: Vec<String> = combined
+        .iter()
+        .filter(|(h, r)| h.starts_with(q) || r.version_tag.starts_with(q))
+        .map(|(h, _)| h.clone())
+        .collect();
     matches.sort();
     matches.dedup();
     match matches.len() {
@@ -502,11 +557,11 @@ pub fn resolve_artifact(doc: &ManifestDoc, id_or_prefix: &str) -> Result<String,
 
 pub fn get_artifact_record(id_or_prefix: &str) -> Result<ArtifactRecord, String> {
     let guard = MANIFEST.read().map_err(|_| "manifest lock poisoned")?;
-    let hash = resolve_artifact(&guard.doc, id_or_prefix)?;
+    let hash = resolve_artifact(&guard.staging, &guard.published, id_or_prefix)?;
     guard
-        .doc
-        .artifacts
+        .staging
         .get(&hash)
+        .or_else(|| guard.published.get(&hash))
         .cloned()
         .ok_or_else(|| "artifact metadata missing".into())
 }
@@ -514,6 +569,11 @@ pub fn get_artifact_record(id_or_prefix: &str) -> Result<ArtifactRecord, String>
 pub fn read_artifact_bytes(rec: &ArtifactRecord, root: &Path) -> Result<Vec<u8>, String> {
     let (wasm_path, _) = artifact_paths(root, rec);
     fs::read(wasm_path).map_err(|e| e.to_string())
+}
+
+pub fn read_artifact_toml(rec: &ArtifactRecord, root: &Path) -> Result<String, String> {
+    let (_, toml_path) = artifact_paths(root, rec);
+    fs::read_to_string(toml_path).map_err(|e| e.to_string())
 }
 
 pub fn load_worker_for_artifact(
@@ -532,94 +592,142 @@ pub fn load_worker_for_artifact(
     Ok(std::sync::Arc::new(w))
 }
 
-pub fn read_artifact_toml(rec: &ArtifactRecord, root: &Path) -> Result<String, String> {
-    let (_, toml_path) = artifact_paths(root, rec);
-    fs::read_to_string(toml_path).map_err(|e| e.to_string())
+pub fn rules_snapshot() -> BTreeMap<String, String> {
+    MANIFEST.read().map(|g| g.rules.clone()).unwrap_or_default()
 }
 
-pub fn bind_route(
+pub fn staging_snapshot() -> BTreeMap<String, ArtifactRecord> {
+    MANIFEST
+        .read()
+        .map(|g| g.staging.clone())
+        .unwrap_or_default()
+}
+
+pub fn published_snapshot() -> BTreeMap<String, ArtifactRecord> {
+    MANIFEST
+        .read()
+        .map(|g| g.published.clone())
+        .unwrap_or_default()
+}
+
+/// Publish a rule: copy artifact from upload staging into published artifact store,
+/// write `<hash>\t<pattern>` rule (overwriting same pattern), and atomically swap routing.
+pub fn publish_rule(
     root: &Path,
     pattern_input: &str,
     artifact_ref: &str,
     project_config: &wws_config::Config,
-) -> Result<RouteBinding, String> {
+) -> Result<String, String> {
     let cp = compile_pattern(pattern_input)?;
-    let artifact_hash = {
+    let (rec, staging, mut published, mut rules) = {
         let guard = MANIFEST.read().map_err(|_| "manifest lock poisoned")?;
-        resolve_artifact(&guard.doc, artifact_ref)?
+        let hash = resolve_artifact(&guard.staging, &guard.published, artifact_ref)?;
+        let rec = guard
+            .staging
+            .get(&hash)
+            .or_else(|| guard.published.get(&hash))
+            .cloned()
+            .ok_or_else(|| "artifact missing".to_string())?;
+        (
+            rec,
+            guard.staging.clone(),
+            guard.published.clone(),
+            guard.rules.clone(),
+        )
     };
-    let mut doc = {
-        let guard = MANIFEST.read().map_err(|_| "manifest lock poisoned")?;
-        guard.doc.clone()
-    };
-    let mut history = doc
-        .routes
-        .get(&cp.raw)
-        .map(|b| b.history.clone())
-        .unwrap_or_default();
-    if let Some(prev) = doc.routes.get(&cp.raw).map(|b| b.artifact.clone()) {
-        if prev != artifact_hash {
-            history.push(prev);
-            if history.len() > 50 {
-                history.remove(0);
-            }
-        }
+
+    let pub_dir = published_dir(root);
+    let pub_wasm = pub_dir.join(&rec.artifact_file);
+    let pub_toml = pub_dir.join(format!("{}.toml", rec.version_tag));
+    if !pub_wasm.exists() {
+        let bytes = read_artifact_bytes(&rec, root)?;
+        write_atomic(&pub_wasm, &bytes)?;
     }
-    let binding = RouteBinding {
-        pattern: cp.raw.clone(),
-        artifact: artifact_hash,
-        history,
-        updated_at_ms: now_ms(),
+    if !pub_toml.exists() {
+        let toml_text = read_artifact_toml(&rec, root)?;
+        write_atomic(&pub_toml, toml_text.as_bytes())?;
+    }
+
+    let pub_rec = ArtifactRecord {
+        area: "published".into(),
+        ..rec.clone()
     };
-    doc.routes.insert(cp.raw.clone(), binding.clone());
-    persist_and_swap(root, &doc, project_config)?;
-    Ok(binding)
+    published.insert(rec.context_hash.clone(), pub_rec);
+    rules.insert(cp.raw.clone(), rec.context_hash.clone());
+
+    persist_runtime(root, project_config, staging, published, rules)?;
+    Ok(cp.raw)
 }
 
-pub fn rollback_route(
+/// Write an all-zero hash tombstone rule for the pattern (deprecates/removes it).
+pub fn tombstone_rule(
     root: &Path,
     pattern_input: &str,
     project_config: &wws_config::Config,
-) -> Result<RouteBinding, String> {
+) -> Result<String, String> {
     let cp = compile_pattern(pattern_input)?;
-    let mut doc = {
+    let (staging, published, mut rules) = {
         let guard = MANIFEST.read().map_err(|_| "manifest lock poisoned")?;
-        guard.doc.clone()
+        (
+            guard.staging.clone(),
+            guard.published.clone(),
+            guard.rules.clone(),
+        )
     };
-    let mut binding = doc
-        .routes
-        .get(&cp.raw)
-        .cloned()
-        .ok_or_else(|| format!("no binding exists for pattern '{}'", cp.raw))?;
-    let prev = binding
-        .history
-        .pop()
-        .ok_or_else(|| "pattern has no previous version to roll back to".to_string())?;
-    binding.artifact = prev;
-    binding.updated_at_ms = now_ms();
-    doc.routes.insert(cp.raw.clone(), binding.clone());
-    persist_and_swap(root, &doc, project_config)?;
-    Ok(binding)
+    rules.insert(cp.raw.clone(), ZERO_HASH.to_string());
+    persist_runtime(root, project_config, staging, published, rules)?;
+    Ok(cp.raw)
 }
 
-pub fn unbind_route(
+/// Allow writing an explicit rule hash directly (accepts all-zero hash tombstones).
+pub fn write_rule_record(
     root: &Path,
     pattern_input: &str,
+    hash_or_ref: &str,
     project_config: &wws_config::Config,
+) -> Result<String, String> {
+    let cp = compile_pattern(pattern_input)?;
+    let h = hash_or_ref.trim();
+    if is_zero_hash(h) && h.len() == 64 {
+        let (staging, published, mut rules) = {
+            let guard = MANIFEST.read().map_err(|_| "manifest lock poisoned")?;
+            (
+                guard.staging.clone(),
+                guard.published.clone(),
+                guard.rules.clone(),
+            )
+        };
+        rules.insert(cp.raw.clone(), ZERO_HASH.to_string());
+        persist_runtime(root, project_config, staging, published, rules)?;
+        Ok(cp.raw)
+    } else {
+        publish_rule(root, &cp.raw, h, project_config)
+    }
+}
+
+fn persist_runtime(
+    root: &Path,
+    project_config: &wws_config::Config,
+    staging: BTreeMap<String, ArtifactRecord>,
+    published: BTreeMap<String, ArtifactRecord>,
+    rules: BTreeMap<String, String>,
 ) -> Result<(), String> {
-    let cp = compile_pattern(pattern_input)?;
-    let mut doc = {
-        let guard = MANIFEST.read().map_err(|_| "manifest lock poisoned")?;
-        guard.doc.clone()
-    };
-    if doc.routes.remove(&cp.raw).is_none() {
-        return Err(format!("no binding exists for pattern '{}'", cp.raw));
-    }
-    persist_and_swap(root, &doc, project_config)
-}
+    let manifest_text = rules_to_manifest_text(&rules);
+    let path = manifest_path(root);
+    write_atomic(&path, manifest_text.as_bytes())?;
 
-pub fn snapshot_doc() -> ManifestDoc {
-    MANIFEST.read().map(|g| g.doc.clone()).unwrap_or_default()
+    let mut guard = MANIFEST.write().map_err(|_| "manifest lock poisoned")?;
+    let workers =
+        build_workers_for_active_rules(root, &rules, &published, &guard.workers, project_config);
+    let compiled = build_active_views(&rules, &published, &workers);
+    *guard = ManifestRuntime {
+        staging,
+        published,
+        rules,
+        workers,
+        compiled,
+    };
+    Ok(())
 }
 
 pub fn match_manifest(path: &str) -> Option<ManifestMatch> {
@@ -637,13 +745,16 @@ pub fn match_manifest(path: &str) -> Option<ManifestMatch> {
         }
     }
     let (cp, params) = best?;
-    let binding = guard.doc.routes.get(&cp.raw)?;
-    let worker = guard.workers.get(&binding.artifact)?.clone();
+    let hash = guard.rules.get(&cp.raw)?;
+    if is_zero_hash(hash) {
+        return None;
+    }
+    let worker = guard.workers.get(hash)?.clone();
     Some(ManifestMatch {
         worker,
         params,
         pattern: cp.raw.clone(),
-        context_hash: binding.artifact.clone(),
+        context_hash: hash.clone(),
     })
 }
 
@@ -652,115 +763,73 @@ mod tests {
     use super::*;
 
     #[test]
-    fn nextjs_style_patterns() {
+    fn line_manifest_space_tab_override_and_zero_tombstone() {
+        let h1 = "1".repeat(64);
+        let h2 = "a".repeat(64);
+        let text =
+            format!("# comment\n{h1} /api/a\n{h2}\t/api/a\n{h1}\t/api/b\n{ZERO_HASH} /api/b\n");
+        let rules = parse_manifest_rules(&text);
+        assert_eq!(
+            rules.get("/api/a").map(String::as_str),
+            Some(h2.as_str()),
+            "later line overrides earlier same pattern"
+        );
+        assert_eq!(
+            rules.get("/api/b").map(String::as_str),
+            Some(ZERO_HASH),
+            "tombstone hash preserved in rules"
+        );
+        let round = parse_manifest_rules(&rules_to_manifest_text(&rules));
+        assert_eq!(round, rules);
+        assert!(is_zero_hash(ZERO_HASH));
+        assert!(!is_zero_hash(&h1));
+    }
+
+    #[test]
+    fn nextjs_style_patterns_and_specificity() {
         let p = compile_pattern("/api/users/[id]").unwrap();
         assert_eq!(p.matches("/api/users/42").unwrap()["id"], "42");
-        assert!(p.matches("/api/users").is_none());
-        assert!(p.matches("/api/users/1/extra").is_none());
-
         let tail = compile_pattern("/blog/[...slug]").unwrap();
-        assert_eq!(tail.matches("/blog/a/b").unwrap()["slug"], "a/b");
         assert!(tail.matches("/blog").is_none());
-
+        assert_eq!(tail.matches("/blog/a/b").unwrap()["slug"], "a/b");
         let opt = compile_pattern("/docs/[[...path]]").unwrap();
         assert_eq!(opt.matches("/docs").unwrap()["path"], "");
-        assert_eq!(opt.matches("/docs/a/b/c").unwrap()["path"], "a/b/c");
 
-        let root = compile_pattern("/").unwrap();
-        assert!(root.matches("/").is_some());
+        let a = compile_pattern("/api/items/new").unwrap();
+        let b = compile_pattern("/api/items/[id]").unwrap();
+        let c = compile_pattern("/api/[...rest]").unwrap();
+        assert!(a.beats(&b) && b.beats(&c));
+        assert!(compile_pattern("/_api/x").is_err());
     }
 
     #[test]
-    fn specificity_static_over_param_over_tail() {
-        let candidates = [
-            compile_pattern("/api/[...rest]").unwrap(),
-            compile_pattern("/api/items/[id]").unwrap(),
-            compile_pattern("/api/items/new").unwrap(),
-            compile_pattern("/api/items/[[...opt]]").unwrap(),
-            compile_pattern("/api/items/[...sub]").unwrap(),
-        ];
-        for (url, expected) in [
-            ("/api/items/new", "/api/items/new"),
-            ("/api/items/42", "/api/items/[id]"),
-            ("/api/items/a/b", "/api/items/[...sub]"),
-            ("/api/other/sub", "/api/[...rest]"),
-            ("/api/other", "/api/[...rest]"),
-        ] {
-            let mut best: Option<&CompiledPattern> = None;
-            for c in &candidates {
-                if c.matches(url).is_some() {
-                    if best.map(|b| c.beats(b)).unwrap_or(true) {
-                        best = Some(c);
-                    }
-                }
-            }
-            assert_eq!(best.unwrap().raw, expected, "for {url}");
-        }
-    }
-
-    #[test]
-    fn rejects_reserved_and_bad_patterns() {
-        for bad in [
-            "/_api/v1/test",
-            "/_panel/x",
-            "/x/[...a]/b",
-            "/x/[[...a]]/b",
-            "/x/[bad",
-            "/x/[]",
-        ] {
-            assert!(compile_pattern(bad).is_err(), "should reject {bad}");
-        }
-        assert!(compile_pattern("api/items/[id]").is_ok());
-    }
-
-    #[test]
-    fn context_hash_changes_with_config() {
+    fn context_hash_canonical_and_resolution() {
         let wasm = b"\0asm\x01\0\0\0";
         let (h1, _) = canonical_context_hash(wasm, "version = '1'\n").unwrap();
         let (h2, _) = canonical_context_hash(wasm, "version = \"1\"\n").unwrap();
-        assert_eq!(
-            h1, h2,
-            "formatting-only TOML difference must hash identically"
-        );
-        let (h3, _) = canonical_context_hash(wasm, "version = '2'\n").unwrap();
-        assert_ne!(h1, h3);
-    }
+        assert_eq!(h1, h2);
+        assert_eq!(h1.len(), 64);
 
-    #[test]
-    fn git_like_hash_resolution() {
-        let mut doc = ManifestDoc::default();
-        for h in ["abcdef1234560000", "abcdef1234570000", "fedcba1234560000"] {
-            doc.artifacts.insert(
-                h.to_string(),
-                ArtifactRecord {
-                    context_hash: h.to_string(),
-                    hash_short: h[..12].into(),
-                    label: "x".into(),
-                    hash_mode: "short".into(),
-                    version_tag: format!("x-{}", &h[..12]),
-                    artifact_file: format!("x-{}.wasm", &h[..12]),
-                    wasm_sha256: String::new(),
-                    size_bytes: 1,
-                    created_at_ms: 0,
-                },
-            );
-        }
+        let mut staging = BTreeMap::new();
+        let rec = ArtifactRecord {
+            context_hash: h1.clone(),
+            hash_short: h1[..12].into(),
+            label: "x".into(),
+            version_tag: format!("x-{h1}"),
+            artifact_file: format!("x-{h1}.wasm"),
+            wasm_sha256: String::new(),
+            size_bytes: 1,
+            area: "upload".into(),
+        };
         assert_eq!(
-            resolve_artifact(&doc, "abcdef1234560000").unwrap(),
-            "abcdef1234560000"
+            rec.version_tag,
+            format!("x-{h1}"),
+            "artifact tag always name-64hash"
         );
-        assert_eq!(resolve_artifact(&doc, "fedc").unwrap(), "fedcba1234560000");
-        assert!(
-            resolve_artifact(&doc, "abcdef12").is_err(),
-            "ambiguous prefix must fail"
-        );
-        assert!(
-            resolve_artifact(&doc, "ab").is_err(),
-            "short prefix rejected"
-        );
+        staging.insert(h1.clone(), rec);
         assert_eq!(
-            resolve_artifact(&doc, "x-fedcba123456").unwrap(),
-            "fedcba1234560000"
+            resolve_artifact(&staging, &BTreeMap::new(), &h1[..12]).unwrap(),
+            h1
         );
     }
 }

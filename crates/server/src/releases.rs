@@ -66,6 +66,25 @@ fn error_response(
     HttpResponse::build(status).json(body)
 }
 
+fn slugify(name: &str) -> String {
+    let s: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let s = s.trim_matches('-');
+    if s.is_empty() {
+        "worker".into()
+    } else {
+        s.chars().take(64).collect()
+    }
+}
+
 fn conn_to_toml(c: &ConnectionConfig) -> toml::Value {
     let mut t = toml::map::Map::new();
     t.insert(
@@ -146,25 +165,6 @@ fn build_config_toml(req: &UploadRequest) -> Result<String, String> {
     toml::to_string_pretty(&root).map_err(|e| e.to_string())
 }
 
-fn slugify(name: &str) -> String {
-    let s: String = name
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-                c
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    let s = s.trim_matches('-');
-    if s.is_empty() {
-        "worker".into()
-    } else {
-        s.chars().take(64).collect()
-    }
-}
-
 fn public_lab_config(toml_text: &str) -> Value {
     let cfg: Option<WorkerConfig> = toml::from_str(toml_text).ok();
     let mut services = Vec::new();
@@ -217,69 +217,61 @@ fn sample_url_for_pattern(pattern: &str) -> String {
     }
 }
 
-fn enriched_manifest_view(ctx: &ReleaseContext) -> Value {
-    let doc = manifest::snapshot_doc();
-    let mut routes_view = Vec::new();
-    for (pattern, b) in &doc.routes {
-        let rec = doc.artifacts.get(&b.artifact);
-        let hash_short = rec
-            .map(|r| r.hash_short.clone())
-            .unwrap_or_else(|| b.artifact[..b.artifact.len().min(12)].to_string());
-        let version_tag = rec
-            .map(|r| r.version_tag.clone())
-            .unwrap_or_else(|| b.artifact.clone());
-        routes_view.push(json!({
+fn artifact_view(rec: &manifest::ArtifactRecord) -> Value {
+    json!({
+        "context_hash": rec.context_hash,
+        "hash_short": rec.hash_short,
+        "version_tag": rec.version_tag,
+        "artifact_name": rec.artifact_file,
+        "label": rec.label,
+        "area": rec.area,
+        "sha256": rec.wasm_sha256,
+        "size_bytes": rec.size_bytes,
+    })
+}
+
+fn manifest_view(ctx: &ReleaseContext) -> Value {
+    let rules = manifest::rules_snapshot();
+    let published = manifest::published_snapshot();
+    let staging = manifest::staging_snapshot();
+
+    let mut rules_view = Vec::new();
+    for (pattern, hash) in &rules {
+        let tombstone = manifest::is_zero_hash(hash);
+        let rec = published.get(hash);
+        rules_view.push(json!({
             "pattern": pattern,
-            "artifact": b.artifact,
-            "context_hash": b.artifact,
-            "hash_short": hash_short,
-            "version_tag": version_tag,
-            "history": b.history.iter().map(|h| doc.artifacts.get(h).map(|r| r.version_tag.clone()).unwrap_or_else(|| h[..h.len().min(12)].to_string())).collect::<Vec<_>>(),
-            "history_count": b.history.len(),
+            "hash": hash,
+            "is_tombstone": tombstone,
+            "active": !tombstone && rec.is_some(),
+            "version_tag": rec.map(|r| r.version_tag.clone()),
             "sample_url": sample_url_for_pattern(pattern),
-            "updated_at_ms": b.updated_at_ms,
         }));
     }
 
-    let used_hashes: std::collections::HashSet<&String> =
-        doc.routes.values().map(|b| &b.artifact).collect();
-    let mut artifacts = Vec::new();
-    for rec in doc.artifacts.values() {
-        artifacts.push(json!({
-            "release_id": rec.context_hash,
-            "context_hash": rec.context_hash,
-            "hash_short": rec.hash_short,
-            "version_tag": rec.version_tag,
-            "artifact_name": rec.artifact_file,
-            "hash_mode": rec.hash_mode,
-            "sha256": rec.wasm_sha256,
-            "size_bytes": rec.size_bytes,
-            "created_at_ms": rec.created_at_ms,
-            "active": used_hashes.contains(&rec.context_hash),
-        }));
-    }
-
+    let manifest_text =
+        fs::read_to_string(manifest::manifest_path(&ctx.root_path)).unwrap_or_default();
     json!({
         "ok": true,
         "manifest_file": manifest::manifest_path(&ctx.root_path).to_string_lossy(),
-        "version": doc.version,
-        "routes": routes_view,
-        "artifacts": artifacts,
+        "format": "<64hex_hash><space or tab><url_pattern> (all-zero hash = tombstone)",
+        "manifest_text": manifest_text,
+        "rules": rules_view,
+        "staging": staging.values().map(artifact_view).collect::<Vec<_>>(),
+        "published": published.values().map(artifact_view).collect::<Vec<_>>(),
     })
 }
 
 #[get("/_api/v1/manifest")]
 async fn get_manifest(ctx: Data<ReleaseContext>) -> HttpResponse {
-    HttpResponse::Ok().json(enriched_manifest_view(&ctx))
+    HttpResponse::Ok().json(manifest_view(&ctx))
 }
 
 #[derive(Deserialize)]
 pub struct UploadRequest {
     pub name: String,
-    pub hash_mode: Option<String>,
     pub wasm_base64: String,
     pub sha256: Option<String>,
-    pub pattern: Option<String>,
     #[serde(default)]
     pub vars: HashMap<String, String>,
     #[serde(default)]
@@ -287,6 +279,7 @@ pub struct UploadRequest {
     pub config_toml: Option<String>,
 }
 
+/// Upload goes only to the staging area (`.wws/upload/<name>-<64hash>.wasm`) for testing.
 #[post("/_api/v1/workers/upload")]
 async fn upload_worker(ctx: Data<ReleaseContext>, req: Json<UploadRequest>) -> HttpResponse {
     use base64::Engine as _;
@@ -343,13 +336,11 @@ async fn upload_worker(ctx: Data<ReleaseContext>, req: Json<UploadRequest>) -> H
         );
     }
 
-    let hash_mode = req.hash_mode.as_deref().unwrap_or("short");
-    let rec = match manifest::upload_artifact(
+    let rec = match manifest::upload_staging_artifact(
         &ctx.root_path,
         &req.name,
         &bytes,
         &toml_text,
-        hash_mode,
         &ctx.project_config,
     ) {
         Ok(r) => r,
@@ -366,82 +357,33 @@ async fn upload_worker(ctx: Data<ReleaseContext>, req: Json<UploadRequest>) -> H
     audit(
         &ctx.root_path,
         &json!({
-            "action": "upload_artifact",
+            "action": "upload_staging",
             "context_hash": rec.context_hash,
-            "version_tag": rec.version_tag,
-            "hash_mode": rec.hash_mode,
+            "artifact_name": rec.artifact_file,
             "wasm_sha256": digest,
             "size_bytes": bytes.len(),
             "at_ms": now_ms(),
         }),
     );
 
-    let mut extra = json!({});
-    if let Some(p) = req.pattern.as_deref().filter(|p| !p.trim().is_empty()) {
-        let _guard = ctx.publish_lock.lock().await;
-        match run_bind_gates(&ctx, p, &rec.context_hash).await {
-            Ok(checks) => match manifest::bind_route(
-                &ctx.root_path,
-                p,
-                &rec.context_hash,
-                &ctx.project_config,
-            ) {
-                Ok(binding) => {
-                    extra = json!({
-                        "route": {
-                            "pattern": binding.pattern,
-                            "sample_url": sample_url_for_pattern(&binding.pattern),
-                            "artifact": binding.artifact,
-                        },
-                        "checks": checks,
-                    });
-                    audit(
-                        &ctx.root_path,
-                        &json!({
-                            "action": "bind_route",
-                            "pattern": binding.pattern,
-                            "artifact": binding.artifact,
-                            "checks": checks,
-                            "at_ms": now_ms(),
-                        }),
-                    );
-                }
-                Err(e) => {
-                    return error_response(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "MANIFEST_ERROR",
-                        e,
-                        json!({}),
-                    )
-                }
-            },
-            Err((status, code, msg, data)) => {
-                return error_response(status, &code, msg, data);
-            }
-        }
-    }
-
     HttpResponse::Ok().json(json!({
         "ok": true,
-        "release_id": rec.context_hash,
         "context_hash": rec.context_hash,
         "hash_short": rec.hash_short,
-        "hash_mode": rec.hash_mode,
         "version_tag": rec.version_tag,
         "artifact_name": rec.artifact_file,
         "sha256": rec.wasm_sha256,
         "size_bytes": rec.size_bytes,
+        "area": "upload",
         "lab_config": public_lab_config(&toml_text),
-        "extra": extra,
-        "route": extra.get("route").cloned().unwrap_or(Value::Null),
     }))
 }
 
-async fn run_bind_gates(
+async fn run_publish_gates(
     ctx: &ReleaseContext,
     pattern: &str,
     artifact_ref: &str,
-) -> Result<Value, (StatusCode, String, String, Value)> {
+) -> Result<(manifest::ArtifactRecord, Value), (StatusCode, String, String, Value)> {
     if let Err(e) = manifest::compile_pattern(pattern) {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -454,7 +396,6 @@ async fn run_bind_gates(
     let rec = manifest::get_artifact_record(artifact_ref)
         .map_err(|e| (StatusCode::NOT_FOUND, "NOT_FOUND".into(), e, json!({})))?;
 
-    // 1. Production Wasmtime compile gate (using sidecar TOML for the artifact).
     manifest::load_worker_for_artifact(&ctx.root_path, &rec.context_hash, &ctx.project_config)
         .map_err(|e| {
             (
@@ -465,7 +406,6 @@ async fn run_bind_gates(
             )
         })?;
 
-    // 2. Production connection pool health gate.
     let toml_text = manifest::read_artifact_toml(&rec, &ctx.root_path).map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -497,7 +437,16 @@ async fn run_bind_gates(
         };
         checks.insert(name.clone(), item);
     }
-    Ok(Value::Object(checks))
+
+    Ok((rec, Value::Object(checks)))
+}
+
+#[derive(Deserialize)]
+pub struct BindRequest {
+    pub pattern: String,
+    pub artifact: String,
+    #[serde(default)]
+    pub force: bool,
 }
 
 async fn bind_common(
@@ -507,10 +456,37 @@ async fn bind_common(
     force: bool,
 ) -> HttpResponse {
     let _guard = ctx.publish_lock.lock().await;
-    let checks = match run_bind_gates(&ctx, pattern, artifact_ref).await {
-        Ok(c) => c,
+    let trimmed = artifact_ref.trim();
+
+    // Explicit all-zero hash record deprecates the pattern directly.
+    if manifest::is_zero_hash(trimmed) && trimmed.len() == 64 {
+        match manifest::write_rule_record(&ctx.root_path, pattern, trimmed, &ctx.project_config) {
+            Ok(p) => {
+                audit(
+                    &ctx.root_path,
+                    &json!({
+                        "action": "write_tombstone_rule",
+                        "pattern": p,
+                        "hash": manifest::ZERO_HASH,
+                        "at_ms": now_ms(),
+                    }),
+                );
+                return HttpResponse::Ok().json(json!({
+                    "ok": true,
+                    "pattern": p,
+                    "hash": manifest::ZERO_HASH,
+                    "is_tombstone": true,
+                }));
+            }
+            Err(e) => return error_response(StatusCode::BAD_REQUEST, "BAD_PATTERN", e, json!({})),
+        }
+    }
+
+    let (rec, checks) = match run_publish_gates(&ctx, pattern, trimmed).await {
+        Ok(v) => v,
         Err((status, code, msg, data)) => return error_response(status, &code, msg, data),
     };
+
     let failed = checks
         .as_object()
         .map(|m| m.values().any(|v| v["ok"] == false))
@@ -519,8 +495,9 @@ async fn bind_common(
         audit(
             &ctx.root_path,
             &json!({
-                "action": "bind_route_rejected",
+                "action": "publish_rule_rejected",
                 "pattern": pattern,
+                "context_hash": rec.context_hash,
                 "checks": checks,
                 "at_ms": now_ms(),
             }),
@@ -533,14 +510,19 @@ async fn bind_common(
         );
     }
 
-    match manifest::bind_route(&ctx.root_path, pattern, artifact_ref, &ctx.project_config) {
-        Ok(binding) => {
+    match manifest::publish_rule(
+        &ctx.root_path,
+        pattern,
+        &rec.context_hash,
+        &ctx.project_config,
+    ) {
+        Ok(norm_pattern) => {
             audit(
                 &ctx.root_path,
                 &json!({
-                    "action": "bind_route",
-                    "pattern": binding.pattern,
-                    "artifact": binding.artifact,
+                    "action": "publish_rule",
+                    "pattern": norm_pattern,
+                    "artifact": rec.context_hash,
                     "force": force,
                     "checks": checks,
                     "at_ms": now_ms(),
@@ -548,13 +530,15 @@ async fn bind_common(
             );
             HttpResponse::Ok().json(json!({
                 "ok": true,
-                "pattern": binding.pattern,
-                "route_url": binding.pattern,
-                "sample_url": sample_url_for_pattern(&binding.pattern),
-                "artifact": binding.artifact,
-                "context_hash": binding.artifact,
-                "hash_short": &binding.artifact[..12],
-                "history_count": binding.history.len(),
+                "pattern": norm_pattern,
+                "route_url": norm_pattern,
+                "sample_url": sample_url_for_pattern(&norm_pattern),
+                "hash": rec.context_hash,
+                "artifact": rec.context_hash,
+                "context_hash": rec.context_hash,
+                "hash_short": rec.hash_short,
+                "version_tag": rec.version_tag,
+                "artifact_name": rec.artifact_file,
                 "checks": checks,
             }))
         }
@@ -565,14 +549,6 @@ async fn bind_common(
             json!({}),
         ),
     }
-}
-
-#[derive(Deserialize)]
-pub struct BindRequest {
-    pub pattern: String,
-    pub artifact: String,
-    #[serde(default)]
-    pub force: bool,
 }
 
 #[put("/_api/v1/manifest/routes")]
@@ -588,100 +564,49 @@ async fn bind_route_post(ctx: Data<ReleaseContext>, req: Json<BindRequest>) -> H
 #[derive(Deserialize)]
 pub struct PatternRequest {
     pub pattern: String,
-    #[serde(default)]
-    pub force: bool,
 }
 
-#[post("/_api/v1/manifest/routes/rollback")]
-async fn rollback_route(ctx: Data<ReleaseContext>, req: Json<PatternRequest>) -> HttpResponse {
+/// Deprecate a pattern by writing an all-zero hash record for it in the manifest.
+#[post("/_api/v1/manifest/routes/unbind")]
+async fn unbind_route(ctx: Data<ReleaseContext>, req: Json<PatternRequest>) -> HttpResponse {
     let _guard = ctx.publish_lock.lock().await;
-    let pattern = match manifest::compile_pattern(&req.pattern) {
-        Ok(cp) => cp.raw,
-        Err(e) => return error_response(StatusCode::BAD_REQUEST, "BAD_PATTERN", e, json!({})),
-    };
-
-    // Optional health check of the restored target before committing rollback.
-    let target_hash = manifest::snapshot_doc()
-        .routes
-        .get(&pattern)
-        .and_then(|b| b.history.last().cloned());
-    if let Some(th) = target_hash {
-        if !req.force {
-            if let Ok(rec) = manifest::get_artifact_record(&th) {
-                if let Ok(toml_text) = manifest::read_artifact_toml(&rec, &ctx.root_path) {
-                    if let Ok(cfg) = toml::from_str::<WorkerConfig>(&toml_text) {
-                        for (name, cc) in &cfg.features.connections {
-                            let ok = tokio::time::timeout(
-                                Duration::from_secs(8),
-                                wws_worker::health_check_connection(cc),
-                            )
-                            .await
-                            .map(|r| r.is_ok())
-                            .unwrap_or(false);
-                            if !ok {
-                                return error_response(
-                                    StatusCode::CONFLICT,
-                                    "ROLLBACK_TARGET_UNHEALTHY",
-                                    format!("rollback target service '{name}' failed health check"),
-                                    json!({}),
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    match manifest::rollback_route(&ctx.root_path, &pattern, &ctx.project_config) {
-        Ok(binding) => {
+    match manifest::tombstone_rule(&ctx.root_path, &req.pattern, &ctx.project_config) {
+        Ok(p) => {
             audit(
                 &ctx.root_path,
                 &json!({
-                    "action": "rollback_route",
-                    "pattern": pattern,
-                    "artifact": binding.artifact,
+                    "action": "tombstone_rule",
+                    "pattern": p,
+                    "hash": manifest::ZERO_HASH,
                     "at_ms": now_ms(),
                 }),
             );
             HttpResponse::Ok().json(json!({
                 "ok": true,
-                "pattern": binding.pattern,
-                "artifact": binding.artifact,
-                "hash_short": &binding.artifact[..12],
-                "sample_url": sample_url_for_pattern(&binding.pattern),
-                "history_count": binding.history.len(),
+                "pattern": p,
+                "hash": manifest::ZERO_HASH,
+                "is_tombstone": true,
             }))
         }
-        Err(e) => error_response(StatusCode::CONFLICT, "ROLLBACK_FAILED", e, json!({})),
-    }
-}
-
-#[post("/_api/v1/manifest/routes/unbind")]
-async fn unbind_route(ctx: Data<ReleaseContext>, req: Json<PatternRequest>) -> HttpResponse {
-    let _guard = ctx.publish_lock.lock().await;
-    match manifest::unbind_route(&ctx.root_path, &req.pattern, &ctx.project_config) {
-        Ok(()) => {
-            audit(
-                &ctx.root_path,
-                &json!({
-                    "action": "unbind_route",
-                    "pattern": req.pattern,
-                    "at_ms": now_ms(),
-                }),
-            );
-            HttpResponse::Ok().json(json!({"ok": true, "pattern": req.pattern}))
-        }
-        Err(e) => error_response(StatusCode::NOT_FOUND, "NOT_FOUND", e, json!({})),
+        Err(e) => error_response(StatusCode::BAD_REQUEST, "BAD_PATTERN", e, json!({})),
     }
 }
 
 #[get("/_api/v1/releases")]
-async fn list_releases(ctx: Data<ReleaseContext>) -> HttpResponse {
-    let v = enriched_manifest_view(&ctx);
+async fn list_releases(_ctx: Data<ReleaseContext>) -> HttpResponse {
+    let staging: Vec<Value> = manifest::staging_snapshot()
+        .values()
+        .map(artifact_view)
+        .collect();
+    let published: Vec<Value> = manifest::published_snapshot()
+        .values()
+        .map(artifact_view)
+        .collect();
     HttpResponse::Ok().json(json!({
         "ok": true,
-        "releases": v["artifacts"].clone(),
+        "releases": staging,
+        "staging": staging,
+        "published": published,
     }))
 }
 
@@ -714,9 +639,9 @@ async fn get_lab_config(ctx: Data<ReleaseContext>, id: Path<String>) -> HttpResp
             lab["name"] = Value::String(rec.label.clone());
             HttpResponse::Ok().json(json!({
                 "ok": true,
-                "release_id": rec.context_hash,
                 "context_hash": rec.context_hash,
                 "version_tag": rec.version_tag,
+                "artifact_name": rec.artifact_file,
                 "config": lab,
             }))
         }
@@ -910,7 +835,6 @@ pub fn config_release_handlers(cfg: &mut ServiceConfig) {
         .service(publish_release)
         .service(bind_route_put)
         .service(bind_route_post)
-        .service(rollback_route)
         .service(unbind_route)
         .service(list_secrets)
         .service(set_secret)
