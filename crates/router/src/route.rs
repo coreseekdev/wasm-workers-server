@@ -32,7 +32,7 @@ lazy_static! {
 ///
 /// # Examples
 ///
-/// ```
+/// ```text
 /// index.wasm          =>  /
 /// api/index.wasm      =>  /api
 /// api/v2/ping.wasm    =>  /api/v2/ping

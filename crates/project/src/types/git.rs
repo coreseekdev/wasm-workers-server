@@ -127,8 +127,8 @@ fn pull_repository(repo: &Repository, branch: &str) -> Result<()> {
         Ok(mut reference) => {
             // Get the reference name
             let name = match reference.name() {
-                Some(s) => s.to_string(),
-                None => String::from_utf8_lossy(reference.name_bytes()).to_string(),
+                Ok(s) => s.to_string(),
+                Err(_) => String::from_utf8_lossy(reference.name_bytes()).to_string(),
             };
 
             // Perform the pull

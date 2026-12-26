@@ -9,6 +9,7 @@ repository = { workspace = true }
 [dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }
+wasmtime = { workspace = true }
 wasmtime-wasi = { workspace = true }
 wws-config = { workspace = true }
 wws-store = { workspace = true }

@@ -16,15 +16,14 @@ use io::{WasmInput, WasmOutput};
 use sha256::digest as sha256_digest;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::{collections::HashMap, path::Path};
 use stdio::Stdio;
 use wasmtime::{
-    component::{self, Component},
+    component::{self, Component, ResourceTable},
     Config as WasmtimeConfig, Engine, Linker, Module, Store,
 };
-use wasmtime_wasi::{ambient_authority, preview2, Dir, WasiCtxBuilder};
-use wasmtime_wasi_nn::{InMemoryRegistry, Registry, WasiNnCtx};
+use wasmtime_wasi::{p1, p2, FsPerms, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
+use wasmtime_wasi_nn::{InMemoryRegistry, Registry};
 use wws_config::Config as ProjectConfig;
 use wws_runtimes::{init_runtime, CtxBuilder, Runtime};
 
@@ -53,51 +52,28 @@ pub struct Worker {
 
 #[derive(Default)]
 struct Host {
-    pub wasi_preview1_ctx: Option<wasmtime_wasi::WasiCtx>,
-    pub wasi_preview2_ctx: Option<Arc<preview2::WasiCtx>>,
-
-    // Resource table for preview2 if the `preview2_ctx` is in use, otherwise
-    // "just" an empty table.
-    wasi_preview2_table: Arc<preview2::Table>,
-
-    // State necessary for the preview1 implementation of WASI backed by the
-    // preview2 host implementation. Only used with the `--preview2` flag right
-    // now when running core modules.
-    wasi_preview2_adapter: Arc<preview2::preview1::WasiPreview1Adapter>,
-
-    pub wasi_nn: Option<Arc<WasiNnCtx>>,
+    pub wasi_preview1_ctx: Option<p1::WasiP1Ctx>,
+    pub wasi_preview2_ctx: Option<WasiCtx>,
+    wasi_preview2_table: ResourceTable,
+    pub wasi_nn_preview1: Option<wasmtime_wasi_nn::witx::WasiNnCtx>,
+    pub wasi_nn_preview2: Option<wasmtime_wasi_nn::wit::WasiNnCtx>,
     pub http: Option<HttpBindings>,
 }
 
-impl preview2::WasiView for Host {
-    fn table(&self) -> &preview2::Table {
-        &self.wasi_preview2_table
-    }
-
-    fn table_mut(&mut self) -> &mut preview2::Table {
-        Arc::get_mut(&mut self.wasi_preview2_table)
-            .expect("preview2 is not compatible with threads")
-    }
-
-    fn ctx(&self) -> &preview2::WasiCtx {
-        self.wasi_preview2_ctx.as_ref().unwrap()
-    }
-
-    fn ctx_mut(&mut self) -> &mut preview2::WasiCtx {
-        let ctx = self.wasi_preview2_ctx.as_mut().unwrap();
-        Arc::get_mut(ctx).expect("preview2 is not compatible with threads")
+impl WasiView for Host {
+    fn ctx(&mut self) -> WasiCtxView<'_> {
+        WasiCtxView {
+            ctx: self.wasi_preview2_ctx.as_mut().unwrap(),
+            table: &mut self.wasi_preview2_table,
+        }
     }
 }
 
-impl preview2::preview1::WasiPreview1View for Host {
-    fn adapter(&self) -> &preview2::preview1::WasiPreview1Adapter {
-        &self.wasi_preview2_adapter
-    }
-
-    fn adapter_mut(&mut self) -> &mut preview2::preview1::WasiPreview1Adapter {
-        Arc::get_mut(&mut self.wasi_preview2_adapter)
-            .expect("preview2 is not compatible with threads")
-    }
+fn wasi_nn_view(host: &mut Host) -> wasmtime_wasi_nn::wit::WasiNnView<'_> {
+    wasmtime_wasi_nn::wit::WasiNnView::new(
+        &mut host.wasi_preview2_table,
+        host.wasi_nn_preview2.as_mut().unwrap(),
+    )
 }
 
 impl Worker {
@@ -120,14 +96,12 @@ impl Worker {
             }
         }
 
-        let engine = Engine::new(
-            WasmtimeConfig::default()
-                .async_support(true)
-                .wasm_component_model(true),
-        )
-        .map_err(|err| errors::WorkerError::ConfigureRuntimeError {
-            error: format!("error creating engine ({err})"),
-        })?;
+        let engine =
+            Engine::new(WasmtimeConfig::default().wasm_component_model(true)).map_err(|err| {
+                errors::WorkerError::ConfigureRuntimeError {
+                    error: format!("error creating engine ({err})"),
+                }
+            })?;
         let runtime = init_runtime(project_root, path, project_config)?;
         let bytes = runtime.module_bytes()?;
 
@@ -170,61 +144,21 @@ impl Worker {
         wasi_builder: &mut CtxBuilder,
     ) -> Result<()> {
         match wasi_builder {
-            CtxBuilder::Preview1(wasi_builder) => {
-                // Set up environment variables
-                wasi_builder.envs(environment_variables).map_err(|error| {
-                    errors::WorkerError::ConfigureRuntimeError {
-                        error: format!("error configuring runtime: {error}"),
-                    }
-                })?;
+            CtxBuilder::Preview1(wasi_builder) | CtxBuilder::Preview2(wasi_builder) => {
+                wasi_builder.envs(environment_variables);
 
-                // Setup pre-opens
                 if let Some(folders) = self.config.folders.as_ref() {
                     for folder in folders {
                         if let Some(base) = &self.path.parent() {
-                            let dir =
-                                Dir::open_ambient_dir(base.join(&folder.from), ambient_authority())
-                                    .map_err(|error| {
-                                        errors::WorkerError::ConfigureRuntimeError {
-                                            error: format!(
-                                                "error setting up pre-opened folders: {error}"
-                                            ),
-                                        }
-                                    })?;
                             wasi_builder
-                                .preopened_dir(dir, &folder.to)
+                                .preopened_dir(
+                                    base.join(&folder.from),
+                                    &folder.to,
+                                    FsPerms::ReadWrite,
+                                )
                                 .map_err(|error| errors::WorkerError::ConfigureRuntimeError {
                                     error: format!("error setting up pre-opened folders: {error}"),
                                 })?;
-                        } else {
-                            return Err(errors::WorkerError::FailedToInitialize);
-                        }
-                    }
-                }
-            }
-            CtxBuilder::Preview2(wasi_builder) => {
-                // Set up environment variables
-                wasi_builder.envs(environment_variables);
-
-                // Setup pre-opens
-                if let Some(folders) = self.config.folders.as_ref() {
-                    for folder in folders {
-                        if let Some(base) = &self.path.parent() {
-                            let dir =
-                                Dir::open_ambient_dir(base.join(&folder.from), ambient_authority())
-                                    .map_err(|error| {
-                                        errors::WorkerError::ConfigureRuntimeError {
-                                            error: format!(
-                                                "error setting up pre-opened folders: {error}"
-                                            ),
-                                        }
-                                    })?;
-                            wasi_builder.preopened_dir(
-                                dir,
-                                preview2::DirPerms::all(),
-                                preview2::FilePerms::all(),
-                                &folder.to,
-                            );
                         } else {
                             return Err(errors::WorkerError::FailedToInitialize);
                         }
@@ -248,23 +182,24 @@ impl Worker {
     ) -> Result<WasmOutput> {
         let input = serde_json::to_string(&WasmInput::new(request, body, kv)).unwrap();
 
-        let mut linker = Linker::new(&self.engine);
-        let mut component_linker = component::Linker::new(&self.engine);
+        let mut linker: Linker<Host> = Linker::new(&self.engine);
+        let mut component_linker: component::Linker<Host> = component::Linker::new(&self.engine);
 
         if let ModuleOrComponent::Module(_) = &self.module_or_component {
-            wasmtime_wasi::add_to_linker(&mut linker, |host: &mut Host| {
+            p1::add_to_linker_async(&mut linker, |host: &mut Host| {
                 host.wasi_preview1_ctx.as_mut().unwrap()
             })
             .map_err(|error| errors::WorkerError::ConfigureRuntimeError {
                 error: format!("error adding WASI preview1 to linker ({error})"),
             })?;
 
-            http_add_to_linker(&mut linker, |host: &mut Host| host.http.as_mut().unwrap())
-                .map_err(|error| errors::WorkerError::ConfigureRuntimeError {
+            http_add_to_linker(&mut linker).map_err(|error| {
+                errors::WorkerError::ConfigureRuntimeError {
                     error: format!("error adding HTTP bindings to linker ({error})"),
-                })?;
+                }
+            })?;
         } else {
-            preview2::command::add_to_linker(&mut component_linker).map_err(|error| {
+            p2::add_to_linker_async(&mut component_linker).map_err(|error| {
                 errors::WorkerError::ConfigureRuntimeError {
                     error: format!("error adding WASI preview2 to linker ({error})"),
                 }
@@ -277,19 +212,17 @@ impl Worker {
         let mut wasi_builder = if let ModuleOrComponent::Module(_) = &self.module_or_component {
             CtxBuilder::Preview1(WasiCtxBuilder::new())
         } else {
-            CtxBuilder::Preview2(preview2::WasiCtxBuilder::new())
+            CtxBuilder::Preview2(WasiCtxBuilder::new())
         };
         self.prepare_wasi_context(&environment_variables, &mut wasi_builder)?;
 
         let stdio = Stdio::new(&input);
         let mut wasi_builder = stdio.configure_wasi_ctx(wasi_builder);
-
         self.runtime.prepare_wasi_ctx(&mut wasi_builder)?;
 
         let allowed_backends = &self.config.features.wasi_nn.allowed_backends;
         let preload_models = &self.config.features.wasi_nn.preload_models;
         let wasi_nn = if !preload_models.is_empty() {
-            // Preload the models on the host.
             let graphs = preload_models
                 .iter()
                 .map(|m| m.build_graph_data(&self.path))
@@ -301,29 +234,29 @@ impl Worker {
                     },
                 )
             })?;
-
-            Some(Arc::new(WasiNnCtx::new(backends, registry)))
+            Some((backends, registry))
         } else if !allowed_backends.is_empty() {
             let registry = Registry::from(InMemoryRegistry::new());
             let mut backends = Vec::new();
 
-            // Load the given backends:
             for b in allowed_backends.iter() {
                 if let Some(backend) = b.to_backend() {
                     backends.push(backend);
                 }
             }
-
-            Some(Arc::new(WasiNnCtx::new(backends, registry)))
+            Some((backends, registry))
         } else {
             None
         };
 
         let host = match wasi_builder {
             CtxBuilder::Preview1(mut wasi_builder) => {
-                if wasi_nn.is_some() {
+                let mut wasi_nn_preview1 = None;
+                if let Some((backends, registry)) = wasi_nn {
+                    wasi_nn_preview1 =
+                        Some(wasmtime_wasi_nn::witx::WasiNnCtx::new(backends, registry));
                     wasmtime_wasi_nn::witx::add_to_linker(&mut linker, |host: &mut Host| {
-                        Arc::get_mut(host.wasi_nn.as_mut().unwrap()).unwrap()
+                        host.wasi_nn_preview1.as_mut().unwrap()
                     })
                     .map_err(|err| {
                         errors::WorkerError::RuntimeError(
@@ -334,8 +267,8 @@ impl Worker {
                     })?;
                 }
                 Host {
-                    wasi_preview1_ctx: Some(wasi_builder.build()),
-                    wasi_nn,
+                    wasi_preview1_ctx: Some(wasi_builder.build_p1()),
+                    wasi_nn_preview1,
                     http: Some(HttpBindings {
                         http_config: self.config.features.http_requests.clone(),
                     }),
@@ -343,31 +276,22 @@ impl Worker {
                 }
             }
             CtxBuilder::Preview2(mut wasi_builder) => {
-                if wasi_nn.is_some() {
-                    wasmtime_wasi_nn::wit::ML::add_to_linker(
-                        &mut component_linker,
-                        |host: &mut Host| Arc::get_mut(host.wasi_nn.as_mut().unwrap()).unwrap(),
-                    )
-                    .map_err(|err| {
-                        errors::WorkerError::RuntimeError(
-                            wws_runtimes::errors::RuntimeError::WasiContextError {
-                                error: format!("{}", err),
-                            },
-                        )
-                    })?;
+                let mut wasi_nn_preview2 = None;
+                if let Some((backends, registry)) = wasi_nn {
+                    wasmtime_wasi_nn::wit::add_to_linker(&mut component_linker, wasi_nn_view)
+                        .map_err(|err| {
+                            errors::WorkerError::RuntimeError(
+                                wws_runtimes::errors::RuntimeError::WasiContextError {
+                                    error: format!("{}", err),
+                                },
+                            )
+                        })?;
+                    wasi_nn_preview2 =
+                        Some(wasmtime_wasi_nn::wit::WasiNnCtx::new(backends, registry));
                 }
-                let mut table = preview2::Table::default();
                 Host {
-                    wasi_preview2_ctx: Some(Arc::new(wasi_builder.build(&mut table).map_err(
-                        |error| errors::WorkerError::ConfigureRuntimeError {
-                            error: format!("error configuring WASI preview 2: {error}"),
-                        },
-                    )?)),
-                    wasi_preview2_table: Arc::new(table),
-                    wasi_preview2_adapter: Arc::new(
-                        preview2::preview1::WasiPreview1Adapter::default(),
-                    ),
-                    wasi_nn,
+                    wasi_preview2_ctx: Some(wasi_builder.build()),
+                    wasi_nn_preview2,
                     http: Some(HttpBindings {
                         http_config: self.config.features.http_requests.clone(),
                     }),
@@ -406,14 +330,10 @@ impl Worker {
 
                     drop(store);
 
-                    stdio
-                        .stdout
-                        .try_into_inner()
-                        .unwrap_or_default()
-                        .into_inner()
+                    stdio.stdout.contents().to_vec()
                 }
                 ModuleOrComponent::Component(component) => {
-                    let (command, _instance) = preview2::command::Command::instantiate_async(
+                    let command = p2::bindings::Command::instantiate_async(
                         &mut store,
                         component,
                         &component_linker,
@@ -435,7 +355,7 @@ impl Worker {
 
                     drop(store);
 
-                    stdio.stdout_preview2.contents().to_vec()
+                    stdio.stdout.contents().to_vec()
                 }
             }
         };

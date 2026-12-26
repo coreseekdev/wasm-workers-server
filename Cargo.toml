@@ -24,10 +24,10 @@ path = "src/main.rs"
 # Main binary (wws CLI dependencies)
 [dependencies]
 actix-web = { workspace = true }
-anyhow = "1.0.66"
-log = "0.4.21"
-env_logger = "0.10.0"
-clap = { version = "4.0.10", features = ["derive"] }
+anyhow = "1.0.105"
+log = "0.4.35"
+env_logger = "0.11.13"
+clap = { version = "4.6.10", features = ["derive"] }
 prettytable-rs = "0.10.0"
 wws-config = { workspace = true }
 wws-router = { workspace = true }
@@ -35,7 +35,7 @@ wws-server = { workspace = true }
 wws-project = { workspace = true }
 
 [dev-dependencies]
-reqwest = { version = "0.11", features = ["blocking"] }
+reqwest = { version = "0.13.5", features = ["blocking"] }
 
 [features]
 default = ["all"]
@@ -76,13 +76,13 @@ exclude = [
 ]
 
 [workspace.dependencies]
-actix-web = "4"
-lazy_static = "1.4.0"
-reqwest = "0.11"
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0.85"
-tokio = "1.28"
-toml = "0.7.0"
+actix-web = "4.25.0"
+lazy_static = "1.5.1"
+reqwest = "0.13.5"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tokio = "1.55.0"
+toml = "1.2.3"
 wws-config = { path = "./crates/config" }
 wws-runtimes = { path = "./crates/runtimes" }
 wws-data-kv = { path = "./crates/data-kv" }
@@ -94,10 +94,9 @@ wws-project = { path = "./crates/project" }
 wws-panel = { path = "./crates/panel" }
 wws-api-manage = { path = "./crates/api-manage" }
 wws-api-manage-openapi = { path = "./crates/api-manage-openapi" }
-wasmparser = "0.113.2"
-wasmtime = "13.0.0"
-wasmtime-wasi = "13.0.0"
-wasmtime-wasi-nn = "13.0.0"
-wasi-common = "13.0.0"
+wasmparser = "0.264.0"
+wasmtime = "52.0.1"
+wasmtime-wasi = "52.0.1"
+wasmtime-wasi-nn = "52.0.1"
 path-slash = "0.2.1"
-openssl = { version = "^0.10.60" }
+openssl = { version = "^0.10.83" }

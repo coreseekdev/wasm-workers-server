@@ -3,7 +3,10 @@
 
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use wax::{Glob, WalkEntry};
+use wax::{
+    walk::{FileIterator, GlobEntry},
+    Glob,
+};
 use wws_store::STORE_FOLDER;
 
 const IGNORE_PATH_PREFIX: &str = "_";
@@ -37,11 +40,11 @@ impl<'t> Files<'t> {
 
     /// Walk through all the different files associated to this
     /// project using a Glob pattern
-    pub fn walk(&self) -> Vec<WalkEntry> {
+    pub fn walk(&self) -> Vec<GlobEntry> {
         return self
             .include_pattern
             .walk(&self.root)
-            .not(self.ignore_patterns.clone())
+            .not(wax::any(self.ignore_patterns.clone()).expect("Failed to build ignore patterns"))
             .expect("Failed to walk the tree when processing files in the current directory")
             .map(|e| e.unwrap())
             .collect();
@@ -79,6 +82,7 @@ mod tests {
 
     use path_slash::PathBufExt as _;
     use std::collections::HashSet;
+    use wax::walk::Entry as _;
 
     #[test]
     fn walk_default() {

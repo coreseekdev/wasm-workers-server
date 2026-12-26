@@ -14,7 +14,7 @@ pub async fn handle_not_found(req: &HttpRequest) -> HttpResponse {
         .root_path;
     let public_404_path = root_path.join("public").join("404.html");
 
-    if let Ok(file) = NamedFile::open_async(public_404_path).await {
+    if let Ok(file) = NamedFile::open(public_404_path) {
         file.into_response(req)
     } else {
         HttpResponse::NotFound().body("")

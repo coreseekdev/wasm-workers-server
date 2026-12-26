@@ -65,10 +65,10 @@ pub async fn handle_assets(req: &HttpRequest) -> Result<NamedFile, Error> {
 
     if let Some(file_path) = retrieve_asset_path(root_path, &parsed_path, false) {
         // File path. This is required for the wasm_handler as dynamic routes may capture static files
-        NamedFile::open_async(file_path).await
+        NamedFile::open(file_path)
     } else if let Some(index_folder_path) = retrieve_asset_path(root_path, &parsed_path, true) {
         // A.k.a pretty urls. We may access /about and this matches to /about/index.html
-        NamedFile::open_async(index_folder_path).await
+        NamedFile::open(index_folder_path)
     } else {
         Err(Error::new(ErrorKind::NotFound, "The file is not present"))
     }

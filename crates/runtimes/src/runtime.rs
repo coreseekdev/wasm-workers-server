@@ -3,11 +3,11 @@
 
 use crate::errors::Result;
 
-use wasmtime_wasi::{preview2, WasiCtxBuilder};
+use wasmtime_wasi::WasiCtxBuilder;
 
 pub enum CtxBuilder {
     Preview1(WasiCtxBuilder),
-    Preview2(preview2::WasiCtxBuilder),
+    Preview2(WasiCtxBuilder),
 }
 
 /// Define the behavior a Runtime must have. This includes methods

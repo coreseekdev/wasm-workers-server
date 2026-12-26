@@ -11,6 +11,7 @@ mod route;
 use files::Files;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
+use wax::walk::Entry as _;
 use wws_config::Config;
 
 pub use route::{Route, WORKERS};

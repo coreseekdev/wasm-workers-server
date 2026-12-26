@@ -8,7 +8,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
 };
-use wasmtime_wasi::{ambient_authority, preview2, Dir};
+use wasmtime_wasi::FsPerms;
 use wws_project::metadata::Runtime as RuntimeMetadata;
 use wws_store::Store;
 
@@ -92,25 +92,12 @@ impl Runtime for ExternalRuntime {
     /// processed by the engine
     fn prepare_wasi_ctx(&self, builder: &mut CtxBuilder) -> Result<()> {
         match builder {
-            CtxBuilder::Preview1(ref mut builder) => {
+            CtxBuilder::Preview1(ref mut builder) | CtxBuilder::Preview2(ref mut builder) => {
                 builder
-                    .preopened_dir(
-                        Dir::open_ambient_dir(&self.store.folder, ambient_authority())?,
-                        "/src",
-                    )?
-                    .args(&self.metadata.args)
+                    .preopened_dir(&self.store.folder, "/src", FsPerms::ReadWrite)
                     .map_err(|err| errors::RuntimeError::WasiContextError {
                         error: format!("{}", err),
-                    })?;
-            }
-            CtxBuilder::Preview2(ref mut builder) => {
-                builder
-                    .preopened_dir(
-                        Dir::open_ambient_dir(&self.store.folder, ambient_authority())?,
-                        preview2::DirPerms::all(),
-                        preview2::FilePerms::all(),
-                        "/src",
-                    )
+                    })?
                     .args(&self.metadata.args);
             }
         }

@@ -48,7 +48,7 @@ impl Config {
     ///
     /// # Examples
     ///
-    /// ```
+    /// ```toml
     /// name = "todos"
     /// version = "1"
     ///

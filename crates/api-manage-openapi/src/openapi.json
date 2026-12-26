@@ -1,5 +1,5 @@
 {
-  "openapi": "3.0.3",
+  "openapi": "3.1.0",
   "info": {
     "title": "Wasm Workers Server Management API",
     "description": "Exposes methods to read current workers, services and to configure and run projects",
@@ -17,7 +17,6 @@
           "handlers::v0::workers"
         ],
         "summary": "Return the list of loaded workers.",
-        "description": "Return the list of loaded workers.",
         "operationId": "handle_api_workers",
         "responses": {
           "200": {
@@ -42,7 +41,6 @@
           "handlers::v0::workers"
         ],
         "summary": "Return the details of a specific worker. It includes all the configuration details",
-        "description": "Return the details of a specific worker. It includes all the configuration details",
         "operationId": "handle_api_worker",
         "parameters": [
           {
@@ -106,6 +104,89 @@
             "type": "string",
             "description": "API path for this specific worker.",
             "example": "/api/hello"
+          }
+        }
+      },
+      "WorkerConfig": {
+        "type": "object",
+        "description": "Defines a worker in a given application.",
+        "required": [
+          "id",
+          "name",
+          "version",
+          "data",
+          "folders",
+          "vars"
+        ],
+        "properties": {
+          "data": {
+            "$ref": "#/components/schemas/WorkerConfigData",
+            "description": "Associated data configuration"
+          },
+          "folders": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WorkerFolder"
+            },
+            "description": "Mounted folders"
+          },
+          "id": {
+            "type": "string",
+            "description": "The worker identifier",
+            "example": "default"
+          },
+          "name": {
+            "type": "string",
+            "description": "The associated name to this worker",
+            "example": "default"
+          },
+          "vars": {
+            "type": "object",
+            "description": "Environment variables",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "version": {
+            "type": "string",
+            "description": "Version of the configuration file",
+            "example": "/api/hello"
+          }
+        }
+      },
+      "WorkerConfigData": {
+        "type": "object",
+        "description": "Data configuration for this specific worker",
+        "properties": {
+          "kv": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Key/Value namespace this worker can read/write"
+          }
+        }
+      },
+      "WorkerFolder": {
+        "type": "object",
+        "description": "Data configuration for this specific worker",
+        "required": [
+          "from",
+          "to"
+        ],
+        "properties": {
+          "from": {
+            "type": "string",
+            "description": "Filesystem path to mount in the worker",
+            "example": "/tmp/worker-dir"
+          },
+          "to": {
+            "type": "string",
+            "description": "Worker internal location for this specific folder",
+            "example": "/tmp"
           }
         }
       }

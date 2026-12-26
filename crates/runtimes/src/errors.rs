@@ -12,7 +12,7 @@ pub enum RuntimeError {
     MissingRuntime { extension: String },
     StoreError(wws_store::errors::StoreError),
     WasiContextError { error: String },
-    WasiError(Option<wasmtime_wasi::Error>),
+    WasiError(Option<wasmtime::Error>),
 }
 
 impl From<wws_store::errors::StoreError> for RuntimeError {
@@ -33,8 +33,8 @@ impl From<std::io::Error> for RuntimeError {
     }
 }
 
-impl From<wasmtime_wasi::Error> for RuntimeError {
-    fn from(error: wasmtime_wasi::Error) -> Self {
+impl From<wasmtime::Error> for RuntimeError {
+    fn from(error: wasmtime::Error) -> Self {
         RuntimeError::WasiError(Some(error))
     }
 }

@@ -12,11 +12,11 @@ repository = { workspace = true }
 path = "src/lib.rs"
 
 [dependencies]
-anyhow = "1.0.63"
-http = "0.2.8"
+anyhow = "1.0.105"
+http = "1.6.0"
 worker = { path = "./worker" }
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0.85"
-base64 = "0.21.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+base64 = "0.23.1"
 # Use an old version until we add support for components.
 wit-bindgen-rust = { git = "https://github.com/bytecodealliance/wit-bindgen", rev = "cb871cfa1ee460b51eb1d144b175b9aab9c50aba" }
