@@ -10,7 +10,7 @@ export default defineConfig({
     base: "/_panel/",
     server: {
         proxy: {
-            '/_api': 'http://localhost:8080',
+            '/_api': 'http://localhost:8081',
         }
     }
 })

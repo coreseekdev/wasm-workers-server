@@ -5,10 +5,10 @@ use crate::errors::Result;
 use crate::features::http_requests::HttpRequestsConfig;
 use crate::features::wasi_nn::WasiNnConfig;
 use crate::features::{data::ConfigData, folders::Folder};
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::fs;
 use std::path::PathBuf;
-use std::{env, fs};
 use toml::from_str;
 use wws_data_kv::KVConfigData;
 
@@ -20,6 +20,58 @@ pub struct Features {
     pub http_requests: HttpRequestsConfig,
     /// Enables WASI-NN bindings for Machine Learning inference
     pub wasi_nn: WasiNnConfig,
+    /// Named database connection targets available through `wws_db`.
+    #[serde(default)]
+    pub connections: HashMap<String, ConnectionConfig>,
+}
+
+#[derive(Deserialize, Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ConnectionKind {
+    Postgres,
+    Redis,
+}
+
+impl Default for ConnectionKind {
+    fn default() -> Self {
+        Self::Postgres
+    }
+}
+
+#[derive(Deserialize, Serialize, Clone)]
+#[serde(default)]
+pub struct ConnectionConfig {
+    pub kind: ConnectionKind,
+    pub host: String,
+    pub port: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub database: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+    pub tls: bool,
+    pub tls_insecure: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tls_server_name: Option<String>,
+    pub pool_size: usize,
+}
+
+impl Default for ConnectionConfig {
+    fn default() -> Self {
+        Self {
+            kind: ConnectionKind::Postgres,
+            host: String::new(),
+            port: 5432,
+            database: None,
+            username: None,
+            password: None,
+            tls: false,
+            tls_insecure: false,
+            tls_server_name: None,
+            pool_size: 8,
+        }
+    }
 }
 
 /// Workers configuration. These files are optional when no configuration change is required.
@@ -36,9 +88,33 @@ pub struct Config {
     pub data: Option<ConfigData>,
     /// Optional folders
     pub folders: Option<Vec<Folder>>,
-    /// Optional environment configuration
-    #[serde(deserialize_with = "read_environment_variables", default)]
+    /// Optional environment configuration. Values referencing `$ENV_NAME` are
+    /// resolved per execution so they are scoped to each WASI instance.
+    #[serde(default)]
     pub vars: HashMap<String, String>,
+    /// Optional execution resource limits.
+    #[serde(default)]
+    pub limits: LimitsConfig,
+}
+
+#[derive(Deserialize, Clone)]
+#[serde(default)]
+pub struct LimitsConfig {
+    pub request_timeout_ms: u64,
+    pub max_memory_bytes: usize,
+    pub max_output_bytes: usize,
+    pub max_fuel: u64,
+}
+
+impl Default for LimitsConfig {
+    fn default() -> Self {
+        Self {
+            request_timeout_ms: 10_000,
+            max_memory_bytes: 256 * 1024 * 1024,
+            max_output_bytes: 8 * 1024 * 1024,
+            max_fuel: 50_000_000_000,
+        }
+    }
 }
 
 impl Config {
@@ -71,43 +147,5 @@ impl Config {
     /// Returns the data Key/Value namespace if available
     pub fn data_kv_namespace(&self) -> Option<String> {
         Some(self.data_kv_config()?.namespace.clone())
-    }
-}
-
-/// Deserialize the HashMap of variables. By default, this
-/// function won't modify the K or the V of the HashMap. If
-/// V starts with $, its value will be read from the server
-/// environment variables
-fn read_environment_variables<'de, D>(
-    deserializer: D,
-) -> core::result::Result<HashMap<String, String>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let result: core::result::Result<Option<HashMap<String, String>>, D::Error> =
-        Deserialize::deserialize(deserializer);
-
-    match result {
-        Ok(value) => match value {
-            Some(mut options) => {
-                for (_, value) in options.iter_mut() {
-                    // Read the value from the environment variables if available.
-                    // If not, it will default to an empty string
-                    if value.starts_with('$') && !value.contains(' ') {
-                        // Remove the $
-                        value.remove(0);
-
-                        match env::var(&value) {
-                            Ok(env_value) => *value = env_value,
-                            Err(_) => *value = String::new(),
-                        }
-                    }
-                }
-
-                Ok(options)
-            }
-            None => Ok(HashMap::new()),
-        },
-        Err(err) => Err(err),
     }
 }

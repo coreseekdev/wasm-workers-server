@@ -8,9 +8,18 @@ repository = { workspace = true }
 
 [dependencies]
 actix-web = { workspace = true }
+tokio = { workspace = true }
 wws-api-manage = { workspace = true }
 wws-data-kv = { workspace = true }
 wws-router = { workspace = true }
 wws-worker = { workspace = true }
 wws-panel = { workspace = true }
 actix-files = "0.7.11"
+rust-embed = "8.14.0"
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml = { workspace = true }
+wws-config = { workspace = true }
+wasmparser = { workspace = true }
+base64 = "0.23.1"
+sha256 = "1.6.0"

@@ -66,9 +66,17 @@ pub struct Args {
     #[arg(long)]
     git_folder: Option<String>,
 
-    /// Enable the administration panel
+    /// Enable the administration panel (bound to loopback on --admin-port)
     #[arg(long)]
     enable_panel: bool,
+
+    /// Loopback port for the administration panel and management API
+    #[arg(long, default_value_t = 8081)]
+    admin_port: u16,
+
+    /// Loopback port for the isolated browser lab sandbox origin
+    #[arg(long, default_value_t = 8082)]
+    lab_port: u16,
 
     /// Manage language runtimes in your project
     #[command(subcommand)]
@@ -206,8 +214,12 @@ async fn main() -> std::io::Result<()> {
 
         if args.enable_panel {
             println!(
-                "🎛️  The admin panel is available at http://{}:{}/_panel/",
-                &args.hostname, args.port
+                "🎛️  The admin panel is available at http://127.0.0.1:{}/_panel/",
+                args.admin_port
+            );
+            println!(
+                "🧪 The browser lab sandbox origin is http://127.0.0.1:{}/_lab/",
+                args.lab_port
             );
         }
 
@@ -218,6 +230,9 @@ async fn main() -> std::io::Result<()> {
             port: args.port,
             panel: args.enable_panel.into(),
             cors_origins: args.cors,
+            admin_port: args.admin_port,
+            lab_port: args.lab_port,
+            project_config: std::sync::Arc::new(config),
         })
         .await
         .map_err(|err| Error::new(ErrorKind::AddrInUse, err))?;

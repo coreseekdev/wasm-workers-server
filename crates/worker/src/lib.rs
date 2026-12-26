@@ -3,9 +3,11 @@
 
 mod bindings;
 pub mod config;
+pub(crate) mod db;
 pub mod errors;
 pub mod features;
 pub mod io;
+pub mod secrets;
 mod stdio;
 
 use actix_web::HttpRequest;
@@ -35,6 +37,16 @@ pub enum ModuleOrComponent {
 /// A worker contains the engine and the associated runtime.
 /// This struct will process requests by preparing the environment
 /// with the runtime and running it in Wasmtime
+pub async fn health_check_connection(
+    cfg: &config::ConnectionConfig,
+) -> std::result::Result<(), String> {
+    db::health_check_internal(cfg).await
+}
+
+pub fn db_pool_stats() -> serde_json::Value {
+    db::pool_stats()
+}
+
 pub struct Worker {
     /// Worker identifier
     pub id: String,
@@ -50,7 +62,6 @@ pub struct Worker {
     path: PathBuf,
 }
 
-#[derive(Default)]
 struct Host {
     pub wasi_preview1_ctx: Option<p1::WasiP1Ctx>,
     pub wasi_preview2_ctx: Option<WasiCtx>,
@@ -58,6 +69,29 @@ struct Host {
     pub wasi_nn_preview1: Option<wasmtime_wasi_nn::witx::WasiNnCtx>,
     pub wasi_nn_preview2: Option<wasmtime_wasi_nn::wit::WasiNnCtx>,
     pub http: Option<HttpBindings>,
+    pub db_sessions: HashMap<u32, db::DbSession>,
+    pub db_results: HashMap<u32, Vec<u8>>,
+    pub next_db_handle: u32,
+    pub db_services: HashMap<String, config::ConnectionConfig>,
+    pub store_limits: wasmtime::StoreLimits,
+}
+
+impl Default for Host {
+    fn default() -> Self {
+        Self {
+            wasi_preview1_ctx: None,
+            wasi_preview2_ctx: None,
+            wasi_preview2_table: ResourceTable::default(),
+            wasi_nn_preview1: None,
+            wasi_nn_preview2: None,
+            http: None,
+            db_sessions: HashMap::new(),
+            db_results: HashMap::new(),
+            next_db_handle: 1,
+            db_services: HashMap::new(),
+            store_limits: wasmtime::StoreLimitsBuilder::new().build(),
+        }
+    }
 }
 
 impl WasiView for Host {
@@ -96,12 +130,14 @@ impl Worker {
             }
         }
 
-        let engine =
-            Engine::new(WasmtimeConfig::default().wasm_component_model(true)).map_err(|err| {
-                errors::WorkerError::ConfigureRuntimeError {
-                    error: format!("error creating engine ({err})"),
-                }
-            })?;
+        let engine = Engine::new(
+            WasmtimeConfig::default()
+                .wasm_component_model(true)
+                .consume_fuel(true),
+        )
+        .map_err(|err| errors::WorkerError::ConfigureRuntimeError {
+            error: format!("error creating engine ({err})"),
+        })?;
         let runtime = init_runtime(project_root, path, project_config)?;
         let bytes = runtime.module_bytes()?;
 
@@ -143,9 +179,13 @@ impl Worker {
         environment_variables: &[(String, String)],
         wasi_builder: &mut CtxBuilder,
     ) -> Result<()> {
+        let resolved_env: Vec<(String, String)> = environment_variables
+            .iter()
+            .map(|(k, v)| (k.clone(), secrets::resolve_value(v)))
+            .collect();
         match wasi_builder {
             CtxBuilder::Preview1(wasi_builder) | CtxBuilder::Preview2(wasi_builder) => {
-                wasi_builder.envs(environment_variables);
+                wasi_builder.envs(&resolved_env);
 
                 if let Some(folders) = self.config.folders.as_ref() {
                     for folder in folders {
@@ -198,6 +238,11 @@ impl Worker {
                     error: format!("error adding HTTP bindings to linker ({error})"),
                 }
             })?;
+            db::add_to_linker(&mut linker).map_err(|error| {
+                errors::WorkerError::ConfigureRuntimeError {
+                    error: format!("error adding database bindings to linker ({error})"),
+                }
+            })?;
         } else {
             p2::add_to_linker_async(&mut component_linker).map_err(|error| {
                 errors::WorkerError::ConfigureRuntimeError {
@@ -216,7 +261,7 @@ impl Worker {
         };
         self.prepare_wasi_context(&environment_variables, &mut wasi_builder)?;
 
-        let stdio = Stdio::new(&input);
+        let stdio = Stdio::new(&input, self.config.limits.max_output_bytes);
         let mut wasi_builder = stdio.configure_wasi_ctx(wasi_builder);
         self.runtime.prepare_wasi_ctx(&mut wasi_builder)?;
 
@@ -272,6 +317,10 @@ impl Worker {
                     http: Some(HttpBindings {
                         http_config: self.config.features.http_requests.clone(),
                     }),
+                    db_services: self.config.features.connections.clone(),
+                    store_limits: wasmtime::StoreLimitsBuilder::new()
+                        .memory_size(self.config.limits.max_memory_bytes)
+                        .build(),
                     ..Host::default()
                 }
             }
@@ -295,13 +344,26 @@ impl Worker {
                     http: Some(HttpBindings {
                         http_config: self.config.features.http_requests.clone(),
                     }),
+                    db_services: self.config.features.connections.clone(),
+                    store_limits: wasmtime::StoreLimitsBuilder::new()
+                        .memory_size(self.config.limits.max_memory_bytes)
+                        .build(),
                     ..Host::default()
                 }
             }
         };
 
-        let contents = {
+        let timeout_ms = self.config.limits.request_timeout_ms.clamp(1_000, 60_000);
+        let max_fuel = self.config.limits.max_fuel;
+        let contents = tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), async {
             let mut store = Store::new(&self.engine, host);
+            store.set_fuel(max_fuel).map_err(|error| {
+                errors::WorkerError::ConfigureRuntimeError {
+                    error: format!("error setting fuel limit: {error}"),
+                }
+            })?;
+            let _ = store.limiter(|host: &mut Host| &mut host.store_limits);
+
             match &self.module_or_component {
                 ModuleOrComponent::Module(module) => {
                     linker
@@ -329,8 +391,7 @@ impl Worker {
                         })?;
 
                     drop(store);
-
-                    stdio.stdout.contents().to_vec()
+                    Ok::<Vec<u8>, errors::WorkerError>(stdio.stdout.contents().to_vec())
                 }
                 ModuleOrComponent::Component(component) => {
                     let command = p2::bindings::Command::instantiate_async(
@@ -354,13 +415,15 @@ impl Worker {
                         })?;
 
                     drop(store);
-
-                    stdio.stdout.contents().to_vec()
+                    Ok::<Vec<u8>, errors::WorkerError>(stdio.stdout.contents().to_vec())
                 }
             }
-        };
+        })
+        .await
+        .map_err(|_| errors::WorkerError::ConfigureRuntimeError {
+            error: format!("worker execution timed out after {timeout_ms} ms"),
+        })??;
 
-        // Build the output
         let output: WasmOutput = serde_json::from_slice(&contents).map_err(|error| {
             errors::WorkerError::ConfigureRuntimeError {
                 error: format!("error building worker output: {error}"),

@@ -10,6 +10,7 @@ import App from "./app";
 import Home from "./routes/home";
 import Workers from "./routes/workers";
 import Worker from "./routes/worker";
+import LabAndDeploy from "./routes/deploy";
 
 const router = createBrowserRouter([
   {
@@ -19,6 +20,10 @@ const router = createBrowserRouter([
       {
         index: true,
         element: <Home />,
+      },
+      {
+        path: "deploy",
+        element: <LabAndDeploy />
       },
       {
         path: "workers",

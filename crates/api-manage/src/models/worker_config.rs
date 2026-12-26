@@ -54,7 +54,21 @@ impl From<&Worker> for WorkerConfig {
             version: config.version.clone(),
             data: WorkerConfigData::from(config.data.as_ref()),
             folders,
-            vars: config.vars.clone(),
+            vars: config
+                .vars
+                .iter()
+                .map(|(k, v)| {
+                    let lk = k.to_ascii_lowercase();
+                    let sensitive =
+                        lk.contains("password") || lk.contains("secret") || lk.contains("token");
+                    let shown = if sensitive && !v.starts_with('$') {
+                        "******".to_string()
+                    } else {
+                        v.clone()
+                    };
+                    (k.clone(), shown)
+                })
+                .collect(),
         }
     }
 }

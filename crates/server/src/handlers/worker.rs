@@ -9,7 +9,7 @@ use actix_web::{
     HttpRequest, HttpResponse,
 };
 use std::sync::RwLock;
-use wws_router::WORKERS;
+use wws_router::{Routes, WORKERS};
 use wws_worker::io::WasmOutput;
 
 const CORS_HEADER: &str = "Access-Control-Allow-Origin";
@@ -39,9 +39,15 @@ pub async fn handle_worker(req: HttpRequest, body: Bytes) -> HttpResponse {
         .app_data::<Data<RwLock<DataConnectors>>>()
         .expect("error fetching data connectors");
 
-    // First, we need to identify the best suited route
-    let selected_route = app_data.routes.retrieve_best_route(req.path());
-    let worker = if let Some(route) = selected_route {
+    // First, we need to identify the best suited route from the shared live table.
+    let selected_route = match req.app_data::<Data<RwLock<Routes>>>() {
+        Some(routes) => match routes.read() {
+            Ok(guard) => guard.retrieve_best_route(req.path()).cloned(),
+            Err(_) => None,
+        },
+        None => None,
+    };
+    let worker = if let Some(route) = &selected_route {
         // First, check if there's an existing static file. Static assets have more priority
         // than dynamic routes. However, I cannot set the static assets as the first service
         // as it's captures everything.

@@ -6,6 +6,7 @@ mod content;
 
 pub use cache::Cache;
 pub use content::Content;
+pub mod db;
 pub mod io;
 
 pub use worker::worker;

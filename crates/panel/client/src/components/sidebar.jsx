@@ -20,6 +20,11 @@ const items = [
     name: "Workers",
     url: "/_panel/workers",
     shape: cogIconName,
+  },
+  {
+    name: "Lab & Deploy",
+    url: "/_panel/deploy",
+    shape: fileIconName,
   }
 ];
 

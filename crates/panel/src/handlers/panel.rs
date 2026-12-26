@@ -37,5 +37,7 @@ pub async fn handle_static_panel(path: web::Path<String>) -> impl Responder {
 
     HttpResponse::Ok()
         .content_type(content_type)
+        .insert_header(("Cross-Origin-Opener-Policy", "same-origin"))
+        .insert_header(("Cross-Origin-Embedder-Policy", "require-corp"))
         .body(content_data)
 }

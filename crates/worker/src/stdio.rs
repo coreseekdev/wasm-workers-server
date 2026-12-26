@@ -3,7 +3,6 @@ use wws_runtimes::CtxBuilder;
 
 // MemoryOutputPipe requires a capacity limit, which also caps the maximum
 // output size a worker can produce.
-const MAX_OUTPUT_BYTES: usize = 10240;
 
 /// A library to configure the stdio of the WASI context.
 /// Note that currently, wws relies on stdin and stdout
@@ -17,10 +16,10 @@ pub struct Stdio {
 
 impl Stdio {
     /// Initialize the stdio. The stdin will contain the input data.
-    pub fn new(input: &str) -> Self {
+    pub fn new(input: &str, max_output_bytes: usize) -> Self {
         Self {
             stdin: Vec::from(input),
-            stdout: MemoryOutputPipe::new(MAX_OUTPUT_BYTES),
+            stdout: MemoryOutputPipe::new(max_output_bytes.max(1024)),
         }
     }
 

@@ -81,7 +81,7 @@ lazy_static = "1.5.1"
 reqwest = "0.13.5"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
-tokio = "1.55.0"
+tokio = { version = "1.55.0", features = ["rt", "io-util", "time", "net", "sync", "macros"] }
 toml = "1.2.3"
 wws-config = { path = "./crates/config" }
 wws-runtimes = { path = "./crates/runtimes" }
@@ -100,3 +100,7 @@ wasmtime-wasi = "52.0.1"
 wasmtime-wasi-nn = "52.0.1"
 path-slash = "0.2.1"
 openssl = { version = "^0.10.83" }
+tokio-postgres = { version = "0.7.19", features = ["with-serde_json-1"] }
+postgres-native-tls = "0.5.3"
+tokio-native-tls = "0.3.1"
+native-tls = "0.2.18"

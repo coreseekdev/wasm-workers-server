@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <link rel="icon" href="data:," />
+    <title>wws Browser Lab Sandbox</title>
+    <style>
+      body { font-family: system-ui, sans-serif; margin: 24px; color: #1f2937; background: #f8fafc; }
+      .card { background: #fff; border: 1px solid #e5e7eb; border-radius: 8px; padding: 16px; margin-bottom: 16px; }
+      #status { font-weight: 600; font-size: 16px; }
+      #log { background: #0f172a; color: #e2e8f0; padding: 12px; border-radius: 6px; height: 340px; overflow: auto; white-space: pre-wrap; font-size: 12px; }
+      .hint { color: #64748b; font-size: 13px; }
+    </style>
+  </head>
+  <body>
+    <h2>wws 浏览器实验沙箱</h2>
+    <div class="card">
+      <div id="status">初始化中...</div>
+      <p class="hint">此窗口提供独立的跨源隔离测试环境（用于运行上传的 Wasm 实例连接浏览器内 PGlite / Valkey）。关闭此窗口即终止实验运行器。</p>
+    </div>
+    <div class="card">
+      <div class="hint">运行日志</div>
+      <pre id="log"></pre>
+    </div>
+    <script type="module" src="/_lab/lab-main.js"></script>
+  </body>
+</html>
