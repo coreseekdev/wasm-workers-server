@@ -8,6 +8,10 @@ authors = { workspace = true }
 license = { workspace = true }
 repository = { workspace = true }
 
+[features]
+default = ["wws_http"]
+wws_http = []
+
 [lib]
 path = "src/lib.rs"
 

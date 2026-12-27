@@ -158,7 +158,7 @@ pub struct S3Server {
 
 impl S3Server {
     pub fn from_env() -> Self {
-        let root = std::env::var("S3_ROOT").unwrap_or_else(|_| "/data/s3".to_string());
+        let root = std::env::var("S3_ROOT").unwrap_or_else(|_| "/data".to_string());
         let raw_prefix = std::env::var("S3_PREFIX").unwrap_or_else(|_| "/s3".to_string());
         let s3_prefix = normalize_prefix(&raw_prefix);
         let access_key = std::env::var("S3_ACCESS_KEY")

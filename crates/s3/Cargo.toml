@@ -5,15 +5,26 @@ version = { workspace = true }
 edition = { workspace = true }
 license = "Apache-2.0"
 
+[features]
+default = ["host-http"]
+host-http = ["wasm-workers-rs/wws_http"]
+pure-wasi = []
+
 [lib]
 path = "src/lib.rs"
 
 [[bin]]
 name = "wws-s3"
 path = "src/main.rs"
+required-features = ["host-http"]
+
+[[bin]]
+name = "wws-s3-wasi"
+path = "src/wasi_main.rs"
+required-features = ["pure-wasi"]
 
 [dependencies]
-wasm-workers-rs = { path = "../../kits/rust" }
+wasm-workers-rs = { path = "../../kits/rust", default-features = false, features = [] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 hmac = "0.12"
@@ -22,3 +33,8 @@ sha2 = "0.10"
 md-5 = "0.10"
 hex = "0.4"
 base64 = "0.23.1"
+
+[dev-dependencies]
+wasmtime = { workspace = true }
+wasmtime-wasi = { workspace = true }
+tokio = { workspace = true }

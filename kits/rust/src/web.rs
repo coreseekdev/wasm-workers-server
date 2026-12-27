@@ -6,7 +6,7 @@ use std::fmt;
 use std::io::{self, Cursor, Read};
 use std::path::Path;
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", feature = "wws_http"))]
 #[link(wasm_import_module = "wws_http")]
 extern "C" {
     fn meta_len() -> i32;
@@ -24,8 +24,9 @@ extern "C" {
     fn client_close(handle: i32);
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", feature = "wws_http")))]
 mod non_wasm {
+    #![allow(dead_code)]
     pub unsafe fn meta_len() -> i32 {
         0
     }
@@ -65,9 +66,9 @@ mod non_wasm {
     pub unsafe fn client_close(_h: i32) {}
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", feature = "wws_http")))]
 use non_wasm as host;
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", feature = "wws_http"))]
 mod host {
     pub unsafe fn meta_len() -> i32 {
         super::meta_len()
@@ -228,6 +229,12 @@ impl Read for Body {
                 if self.incoming_eof {
                     return Ok(0);
                 }
+                #[cfg(all(target_arch = "wasm32", not(feature = "wws_http")))]
+                let n = match std::io::stdin().read(buf) {
+                    Ok(n) => n as i32,
+                    Err(_) => -1,
+                };
+                #[cfg(not(all(target_arch = "wasm32", not(feature = "wws_http"))))]
                 let n = unsafe {
                     host::req_read(buf.as_mut_ptr() as i32, buf.len().min(1024 * 1024) as i32)
                 };
