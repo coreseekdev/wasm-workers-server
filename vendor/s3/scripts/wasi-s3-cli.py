@@ -216,8 +216,15 @@ def xml_tag(block, tag):
     return None
 
 
+def _repo_tmp_dir():
+    repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
+    d = os.path.join(repo_root, ".s3-compat-run", "wasi-tmp")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
 def run_self_test(wasm_path, host_root=None, wasmtime=None):
-    tmp = host_root or tempfile.mkdtemp(prefix="wws-s3-wasi-test-")
+    tmp = host_root or tempfile.mkdtemp(prefix="wws-s3-wasi-test-", dir=_repo_tmp_dir())
     own_tmp = host_root is None
     results = []
     s = WasiS3Session(tmp, wasm_path=wasm_path, wasmtime=wasmtime)
@@ -241,7 +248,7 @@ def run_self_test(wasm_path, host_root=None, wasmtime=None):
         check("PutObject binary 200 + MD5 ETag", st == 200 and hdr_dict(hdr).get("etag", "").strip('"') == hashlib.md5(payload).hexdigest(), f"{st} {hdr}")
 
         # Host filesystem persistence check via WASI --dir preopen.
-        host_file = os.path.join(tmp, "buckets", "wasi-bucket", "docs", "hello world.bin")
+        host_file = os.path.join(tmp, "buckets", "wasi-bucket", hashlib.sha256(b"docs/hello world.bin").hexdigest())
         check("object persisted on host FS through WASI /data", os.path.isfile(host_file) and open(host_file, "rb").read() == payload)
 
         st, hdr, body = s.request("GET", "/s3/wasi-bucket/docs/hello%20world.bin")
@@ -258,7 +265,7 @@ def run_self_test(wasm_path, host_root=None, wasmtime=None):
         s.request("PUT", "/s3/wasi-bucket/sub/b.txt", body=b"b")
         st, _, body = s.request("GET", "/s3/wasi-bucket?list-type=2&delimiter=/&encoding-type=url", body=b"")
         txt = body.decode()
-        check("ListObjectsV2 delimiter + url encoding", st == 200 and "sub%2F" in txt and "a.txt" in txt, txt[:200])
+        check("ListObjectsV2 delimiter + url encoding", st == 200 and "<Prefix>sub/</Prefix>" in txt and "a.txt" in txt, txt[:200])
 
         # Multipart upload (part1 5 MiB + part2 small)
         st, _, body = s.request("POST", "/s3/wasi-bucket/big.bin?uploads")
@@ -323,7 +330,7 @@ def main():
         return
 
     own_tmp = args.dir is None
-    host_dir = args.dir or tempfile.mkdtemp(prefix="wws-s3-cli-")
+    host_dir = args.dir or tempfile.mkdtemp(prefix="wws-s3-cli-", dir=_repo_tmp_dir())
     body = open(args.body_file, "rb").read() if args.body_file else b""
     headers = []
     for h in args.header:

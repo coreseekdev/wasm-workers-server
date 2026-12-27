@@ -1,0 +1,3 @@
+[submodule "vendor/s3-tests"]
+	path = vendor/s3-tests
+	url = https://github.com/ceph/s3-tests.git

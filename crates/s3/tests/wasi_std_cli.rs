@@ -142,7 +142,12 @@ fn assert_scenario_results(frames: &[(u16, Vec<(String, String)>, Vec<u8>)], hos
     );
     assert!(String::from_utf8_lossy(&frames[4].2).contains("obj.bin"));
     assert_eq!(
-        fs::read(host_dir.join("buckets/pure-bucket/obj.bin")).unwrap(),
+        fs::read(
+            host_dir
+                .join("buckets/pure-bucket")
+                .join(wasm_workers_rs::s3::sha256_hex(b"obj.bin"))
+        )
+        .unwrap(),
         b"pure wasi body stream",
         "object must be persisted into host dir via WASI preopen /data"
     );

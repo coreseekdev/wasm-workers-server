@@ -237,7 +237,6 @@ pub async fn serve(serve_options: ServeOptions) -> Result<Server> {
 
         App::new()
             .wrap(middleware::Logger::default())
-            .wrap(middleware::NormalizePath::trim())
             .app_data(app_data)
             .app_data(routes_data)
             .app_data(Data::clone(&data_connectors))

@@ -23,16 +23,33 @@ pub struct EnableS3Request {
     pub data_dir: Option<String>,
 }
 
+/// Normalizes the S3 path prefix. `"/"` or `""` selects root mounting (`S3_PREFIX = ""`).
 fn norm_prefix(raw: Option<&str>) -> Result<String, String> {
     let p = raw.unwrap_or("/s3").trim();
     let trimmed = p.trim_matches('/');
     if trimmed.is_empty() {
-        return Err("prefix cannot be root '/'; use a non-empty prefix such as /s3".into());
+        return Ok(String::new());
     }
-    if trimmed.contains("..") || trimmed.contains(' ') || trimmed.contains('\t') {
+    if trimmed.contains("..")
+        || trimmed.contains(' ')
+        || trimmed.contains('\t')
+        || trimmed.contains("//")
+    {
         return Err("prefix contains invalid characters".into());
     }
     Ok(format!("/{trimmed}"))
+}
+
+fn s3_patterns(prefix: &str) -> Vec<String> {
+    if prefix.is_empty() {
+        vec!["/".to_string(), "/[...rest]".to_string()]
+    } else {
+        vec![prefix.to_string(), format!("{prefix}/[...rest]")]
+    }
+}
+
+fn s3_endpoint_url(base: &str, prefix: &str) -> String {
+    format!("{base}{prefix}")
 }
 
 fn toml_str(s: &str) -> String {
@@ -116,7 +133,7 @@ pub async fn enable_native_s3(
         }
     };
 
-    for pat in [prefix.clone(), format!("{prefix}/[...rest]")] {
+    for pat in s3_patterns(&prefix) {
         if let Err(e) =
             manifest::publish_rule(&ctx.root_path, &pat, &rec.context_hash, &ctx.project_config)
         {
@@ -136,9 +153,9 @@ pub async fn enable_native_s3(
     HttpResponse::Ok().json(json!({
         "ok": true,
         "scope": "native",
-        "endpoint": format!("http://127.0.0.1:{}{}", ctx.business_port, prefix),
+        "endpoint": s3_endpoint_url(&format!("http://127.0.0.1:{}", ctx.business_port), &prefix),
         "prefix": prefix,
-        "patterns": [prefix, format!("{prefix}/[...rest]")],
+        "patterns": s3_patterns(&prefix),
         "access_key": access_key,
         "secret_key": secret_key,
         "region": region,
@@ -146,7 +163,7 @@ pub async fn enable_native_s3(
         "version_tag": rec.version_tag,
         "host_data_dir": host_data_dir.display().to_string(),
         "env": {
-            "S3_ENDPOINT": format!("http://127.0.0.1:{}{}", ctx.business_port, prefix),
+            "S3_ENDPOINT": s3_endpoint_url(&format!("http://127.0.0.1:{}", ctx.business_port), &prefix),
             "S3_REGION": region,
             "S3_ACCESS_KEY": access_key,
             "S3_SECRET_KEY": secret_key,
@@ -184,7 +201,7 @@ pub async fn enable_lab_bridge(
         "bridge_token": token,
         "lab_origin": lab_origin,
         "s3_wasm_url": format!("{lab_origin}/_lab/s3.wasm"),
-        "endpoint": format!("{lab_origin}{prefix}"),
+        "endpoint": s3_endpoint_url(&lab_origin, &prefix),
         "prefix": prefix,
         "access_key": access_key,
         "secret_key": secret_key,
@@ -232,7 +249,8 @@ mod tests {
         assert_eq!(cfg.storage.data_dir.as_deref(), Some("dir-with-\"quote\""));
         assert_eq!(cfg.limits.request_timeout_ms, 120_000);
 
-        assert!(norm_prefix(Some("/")).is_err());
+        assert_eq!(norm_prefix(Some("/")).unwrap(), "");
+        assert_eq!(s3_patterns(""), vec!["/", "/[...rest]"]);
         assert!(norm_prefix(Some("/../bad")).is_err());
     }
 }

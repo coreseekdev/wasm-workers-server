@@ -11,3 +11,10 @@ examples/*.toml
 **/zig-cache
 **/zig-out
 node_modules
+
+# S3 compatibility test runtime (repo-local; s3-tests itself is a submodule)
+/.venv-s3-tests/
+/.s3-compat-run/
+
+__pycache__/
+*.pyc
