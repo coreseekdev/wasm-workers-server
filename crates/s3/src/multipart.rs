@@ -46,6 +46,7 @@ impl S3Server {
             e.resource = res_path.to_string();
             e
         })?;
+        self.check_mpu_quota(bucket, res_path)?;
         let uid = format!("{}{}", random_hex(24), random_hex(8));
         let udir = self.upload_dir(&uid);
         fs::create_dir_all(udir.join("parts")).map_err(|e| map_fs_err(e, res_path))?;
@@ -72,6 +73,10 @@ impl S3Server {
             content_language: header_string(req, "content-language"),
             checksum_algorithm: cksum_algo.clone(),
             checksum_type: cksum_type.clone(),
+            tags: header_string(req, "x-amz-tagging")
+                .map(|raw| crate::tagging::parse_tagging_header(&raw))
+                .transpose()?
+                .unwrap_or_default(),
         };
         let raw = serde_json::to_vec(&info)
             .map_err(|e| S3Error::new(500, "InternalError", &e.to_string()))?;
@@ -110,7 +115,8 @@ impl S3Server {
             e.resource = res_path.to_string();
             e
         })?;
-        if part_number == 0 || part_number > 10000 {
+        let max_pn = self.limits.max_parts_per_upload.clamp(1, 10_000);
+        if part_number == 0 || part_number > max_pn {
             return Err(S3Error::new(
                 400,
                 "InvalidArgument",
@@ -135,6 +141,7 @@ impl S3Server {
             .map_err(|e| map_fs_err(e, res_path))?;
         let mut md5h = Md5::new();
         let mut ckh = algo.as_deref().and_then(AlgoHasher::new);
+        let mut crc64h = crate::checksum::Crc64Ecma::new();
         let mut total = 0u64;
         let mut buf = vec![0u8; 64 * 1024];
         let stream_res: io::Result<()> = (|| {
@@ -148,6 +155,7 @@ impl S3Server {
                 if let Some(h) = &mut ckh {
                     h.update(&buf[..n]);
                 }
+                crc64h.update(&buf[..n]);
                 file.write_all(&buf[..n])?;
             }
             file.flush()?;
@@ -183,11 +191,13 @@ impl S3Server {
             let _ = fs::remove_file(&tmp_path);
             map_fs_err(e, res_path)
         })?;
+        let part_crc = crc64h.finalize();
         let pmeta = PartMeta {
             etag: md5_hex.clone(),
             size: total,
             key: key.to_string(),
             checksum_value: part_ck_b64.clone(),
+            crc64ecma: Some(part_crc),
         };
         let praw = serde_json::to_vec(&pmeta)
             .map_err(|e| S3Error::new(500, "InternalError", &e.to_string()))?;
@@ -200,6 +210,9 @@ impl S3Server {
             .header("etag", format!("\"{md5_hex}\"").as_str());
         if let (Some(algo_name), Some(ck_val)) = (&algo, &part_ck_b64) {
             builder = builder.header(checksum::header_name(algo_name), ck_val.as_str());
+        }
+        if self.features_for(req).crc64ecma_header {
+            builder = builder.header("x-oss-hash-crc64ecma", part_crc.to_string());
         }
         builder
             .body(Body::empty())
@@ -228,7 +241,16 @@ impl S3Server {
             .with_res(res_path.to_string()));
         }
         let (udir, info) = self.read_upload_info(bucket, key, upload_id)?;
-        let copy_source = header_string(req, "x-amz-copy-source").unwrap_or_default();
+        let feats = self.features_for(req);
+        let copy_source = header_string(req, "x-amz-copy-source")
+            .or_else(|| {
+                if feats.oss_copy_headers {
+                    header_string(req, "x-oss-copy-source")
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_default();
         let clean_src = copy_source.split('?').next().unwrap_or("");
         let decoded_src = percent_decode(clean_src.trim_start_matches('/'), false);
         let (src_bucket, src_key) = decoded_src.split_once('/').ok_or_else(|| {
@@ -245,7 +267,13 @@ impl S3Server {
         let src_md = fs::metadata(&src_path).map_err(|e| map_fs_err(e, res_path))?;
         let src_size = src_md.len();
 
-        let range_hdr = header_string(req, "x-amz-copy-source-range");
+        let range_hdr = header_string(req, "x-amz-copy-source-range").or_else(|| {
+            if feats.oss_copy_headers {
+                header_string(req, "x-oss-copy-source-range")
+            } else {
+                None
+            }
+        });
         let (start, len): (u64, u64) = if let Some(rh) = range_hdr {
             let Some(spec) = rh.trim().strip_prefix("bytes=") else {
                 return Err(
@@ -350,6 +378,7 @@ impl S3Server {
             size: copied,
             key: key.to_string(),
             checksum_value: cksum_val.clone(),
+            crc64ecma: None,
         };
         let praw = serde_json::to_vec(&pmeta)
             .map_err(|e| S3Error::new(500, "InternalError", &e.to_string()))?;
@@ -498,6 +527,7 @@ impl S3Server {
             .map_err(|e| map_fs_err(e, res_path))?;
         let mut buf = vec![0u8; 64 * 1024];
         let mut full_ckh = info.checksum_algorithm.as_deref().and_then(AlgoHasher::new);
+        let mut full_crc64h = crate::checksum::Crc64Ecma::new();
         let mut part_md5s_raw: Vec<u8> = Vec::new();
         let mut part_sizes: Vec<u64> = Vec::new();
         let mut part_cksums_b64: Vec<String> = Vec::new();
@@ -519,6 +549,7 @@ impl S3Server {
                 if let Some(h) = &mut full_ckh {
                     h.update(&buf[..n]);
                 }
+                full_crc64h.update(&buf[..n]);
                 out_file
                     .write_all(&buf[..n])
                     .map_err(|e| map_fs_err(e, res_path))?;
@@ -564,14 +595,12 @@ impl S3Server {
             final_ck = Some((algo_name.clone(), val));
         }
 
-        let dest = self.object_data_path(bucket, key);
-        fs::rename(&tmp, &dest).map_err(|e| {
-            let _ = fs::remove_file(&tmp);
-            map_fs_err(e, res_path)
-        })?;
-
-        let mut user_meta = info.user_metadata.clone();
-        let _ = &mut user_meta;
+        let all_parts_have_crc = part_files.iter().all(|(_, _, pm)| pm.crc64ecma.is_some());
+        let complete_crc = if all_parts_have_crc {
+            Some(full_crc64h.finalize())
+        } else {
+            None
+        };
         let meta = ObjectMeta {
             etag: final_etag.clone(),
             content_type: info.content_type.clone(),
@@ -587,8 +616,10 @@ impl S3Server {
             part_checksums: part_cksums_b64.clone(),
             checksum: final_ck.clone(),
             checksum_type: final_ck_type.clone(),
+            tags: info.tags.clone(),
+            crc64ecma: complete_crc,
         };
-        self.write_object_meta(bucket, &meta)?;
+        self.commit_with_prechecks(bucket, key, &tmp, &meta, req, res_path)?;
         let _ = fs::remove_dir_all(&udir);
 
         let location = format!("/{bucket}/{}", uri_encode_key(key));
@@ -619,7 +650,13 @@ impl S3Server {
             let _ = fs::write(&done_path, raw_rec);
         }
 
-        Ok(xml_response(200, xml_out))
+        let mut resp = xml_response(200, xml_out);
+        if self.features_for(req).crc64ecma_header {
+            if let Some(crc) = complete_crc {
+                crate::object::insert_h(&mut resp, "x-oss-hash-crc64ecma", &crc.to_string());
+            }
+        }
+        Ok(resp)
     }
 
     pub(crate) fn abort_multipart_upload(

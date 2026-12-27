@@ -12,7 +12,10 @@ const SK: &str = "test-secret-key";
 const REGION: &str = "us-east-1";
 
 fn test_server(name: &str, allow_anon: bool, min_part_size: u64) -> (S3Server, PathBuf) {
-    let dir = std::env::temp_dir().join(format!("wws-s3-test-{name}-{}", std::process::id()));
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join(".s3-compat-run/rust-tests")
+        .join(format!("wws-s3-test-{name}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     let srv = S3Server::new(

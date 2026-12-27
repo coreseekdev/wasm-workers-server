@@ -589,8 +589,15 @@ pub(crate) fn handle_post_object(
         part_checksums: Vec::new(),
         checksum: meta_cksum.clone(),
         checksum_type: None,
+        tags: parse_post_tags(&fmap)?,
+        crc64ecma: if srv.features_for(req).crc64ecma_header {
+            compute_file_crc64ecma(&tmp_file).ok()
+        } else {
+            None
+        },
     };
-    if let Err(e) = srv.commit_temp_object(bucket, &key, &tmp_file, &meta) {
+    let _commit_lock = srv.lock_key(bucket, &key)?;
+    if let Err(e) = srv.commit_temp_object(bucket, &key, &tmp_file, &meta, Some(req)) {
         let _ = fs::remove_file(&tmp_file);
         return Err(e);
     }
@@ -652,4 +659,34 @@ fn compute_file_cksum_b64(path: &std::path::Path, algo: &str) -> Result<String, 
         h.update(&buf[..n]);
     }
     Ok(base64::engine::general_purpose::STANDARD.encode(h.finalize()))
+}
+
+fn parse_post_tags(
+    fmap: &std::collections::HashMap<String, String>,
+) -> Result<std::collections::BTreeMap<String, String>, S3Error> {
+    match fmap.get("tagging") {
+        None => Ok(std::collections::BTreeMap::new()),
+        Some(raw) => {
+            let wrapped = if raw.contains("<Tagging") {
+                raw.clone()
+            } else {
+                format!("<Tagging>{raw}</Tagging>")
+            };
+            crate::tagging::parse_tagset_xml(&wrapped)
+        }
+    }
+}
+
+fn compute_file_crc64ecma(path: &std::path::Path) -> io::Result<u64> {
+    let mut f = fs::File::open(path)?;
+    let mut h = checksum::Crc64Ecma::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(h.finalize())
 }

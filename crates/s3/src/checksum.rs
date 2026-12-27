@@ -56,6 +56,48 @@ fn crc64nvme_table() -> &'static [u64; 256] {
     })
 }
 
+fn crc64xz_table() -> &'static [u64; 256] {
+    static T: OnceLock<[u64; 256]> = OnceLock::new();
+    T.get_or_init(|| {
+        let mut t = [0u64; 256];
+        for (i, slot) in t.iter_mut().enumerate() {
+            let mut c = i as u64;
+            for _ in 0..8 {
+                c = if c & 1 != 0 {
+                    (c >> 1) ^ 0xC96C5795D7870F42
+                } else {
+                    c >> 1
+                };
+            }
+            *slot = c;
+        }
+        t
+    })
+}
+
+#[derive(Clone, Copy)]
+pub struct Crc64Ecma {
+    crc: u64,
+}
+
+impl Crc64Ecma {
+    pub fn new() -> Self {
+        Self { crc: u64::MAX }
+    }
+
+    pub fn update(&mut self, mut data: &[u8]) {
+        let t = crc64xz_table();
+        while let Some((b, rest)) = data.split_first() {
+            self.crc = t[((self.crc as u8) ^ *b) as usize] ^ (self.crc >> 8);
+            data = rest;
+        }
+    }
+
+    pub fn finalize(self) -> u64 {
+        !self.crc
+    }
+}
+
 fn make_table(poly: u32) -> [u32; 256] {
     let mut t = [0u32; 256];
     for (i, slot) in t.iter_mut().enumerate() {
@@ -223,6 +265,21 @@ pub fn validate_and_compute(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn crc64ecma_oss_official_crcmod_vectors_match() {
+        for (data, expected) in [
+            (b"".as_slice(), 0u64),
+            (b"123456789".as_slice(), 11051210869376104954u64),
+            (b"hello world".as_slice(), 5981764153023615706u64),
+        ] {
+            let mut h = Crc64Ecma::new();
+            for chunk in data.chunks(3) {
+                h.update(chunk);
+            }
+            assert_eq!(h.finalize(), expected);
+        }
+    }
 
     #[test]
     fn known_aws_vectors_match() {

@@ -293,3 +293,56 @@ EXACT_REASONS = {
     "acl": "测试调用 ACL API / 传入 ACL 参数 / 依赖匿名公共权限客户端（ACL 模型已整体排除）",
     "versioning": "测试开启/配置 Versioning 或指定 VersionId / 调用 list_object_versions 验证多版本行为",
 }
+
+# Positive restoration list: upstream tests corresponding to Tagging (object & bucket),
+# Lifecycle configuration CRUD / x-amz-expiration headers, and Bucket Policy CRUD that ARE
+# implemented now. For ONLY these exact test names, the broad feature-group marker/name rules
+# below are skipped (`tagging`, `lifecycle`, `tagging|tag_set`, `policy`), while ACL AST rules,
+# Versioning AST rules, `fails_on_aws`/`fails_on_rgw`, file exclusions and all other rules still
+# apply unchanged. Cross-account signed (`alt_client`) policy tests remain excluded under the
+# ACL / cross-account single-tenant boundary.
+SUPPORTED_EXTENDED_TESTS = frozenset([
+    'test_set_bucket_tagging',
+    'test_get_obj_tagging',
+    'test_get_obj_head_tagging',
+    'test_put_max_tags',
+    'test_put_excess_tags',
+    'test_put_max_kvsize_tags',
+    'test_put_excess_key_tags',
+    'test_put_excess_val_tags',
+    'test_put_modify_tags',
+    'test_put_delete_tags',
+    'test_post_object_tags_authenticated_request',
+    'test_put_obj_with_tags',
+    'test_set_multipart_tagging',
+    'test_lifecycle_set',
+    'test_lifecycle_get',
+    'test_lifecycle_delete',
+    'test_lifecycle_get_no_id',
+    'test_lifecycle_id_too_long',
+    'test_lifecycle_same_id',
+    'test_lifecycle_invalid_status',
+    'test_lifecycle_set_date',
+    'test_lifecycle_set_invalid_date',
+    'test_lifecycle_expiration_days0',
+    'test_lifecycle_expiration_header_put',
+    'test_lifecycle_expiration_header_head',
+    'test_lifecycle_expiration_header_tags_head',
+    'test_lifecycle_expiration_header_and_tags_head',
+    'test_lifecycle_set_noncurrent',
+    'test_lifecycle_set_deletemarker',
+    'test_lifecycle_set_filter',
+    'test_lifecycle_set_empty_filter',
+    'test_lifecycle_set_multipart',
+    'test_set_get_del_bucket_policy',
+])
+
+RESTORABLE_GROUP_RULES = frozenset([
+    "marker:tagging",
+    "marker:lifecycle",
+    "marker:lifecycle_expiration",
+    "marker:bucket_policy",
+    "name:tagging|tag_set",
+    "name:lifecycle",
+    "name:policy",
+])

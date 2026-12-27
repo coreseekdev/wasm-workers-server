@@ -1,6 +1,8 @@
+use crate::parse_http_date_unix;
 use base64::Engine as _;
 use hmac::{Hmac, Mac};
 use sha1::Sha1;
+use std::collections::BTreeMap;
 use wasm_workers_rs::s3::{
     canonical_query_from_pairs, canonical_uri_from_path, compute_v4_signature, parse_amz_datetime,
     unix_now,
@@ -95,11 +97,27 @@ fn parse_authorization(value: &str) -> Option<(String, String, String, Vec<Strin
     ))
 }
 
-pub fn verify_request(req: &Request, cfg: &AuthConfig) -> Result<(), AuthError> {
+pub use crate::policy::Identity;
+
+pub fn verify_request(
+    req: &Request,
+    cfg: &AuthConfig,
+    oss_v1: bool,
+    oss_canon_base: &str,
+) -> Result<Identity, AuthError> {
     if cfg.allow_anonymous {
-        return Ok(());
+        return Ok(Identity::Owner);
     }
     let query = req.query_pairs();
+    let has_oss_v1_q = oss_v1 && query.iter().any(|(k, _)| k == "OSSAccessKeyId");
+    let has_presign_q = query
+        .iter()
+        .any(|(k, _)| k == "X-Amz-Algorithm" || k == "AWSAccessKeyId")
+        || has_oss_v1_q;
+    let has_auth_header = req.headers().get("authorization").is_some();
+    if !has_presign_q && !has_auth_header {
+        return Ok(Identity::Anonymous);
+    }
     let algorithm_q = query
         .iter()
         .find(|(k, _)| k == "X-Amz-Algorithm")
@@ -151,6 +169,13 @@ pub fn verify_request(req: &Request, cfg: &AuthConfig) -> Result<(), AuthError> 
         let expires: i64 = get_q("X-Amz-Expires")
             .and_then(|s| s.parse().ok())
             .ok_or_else(|| err(403, "AccessDenied", "Missing or invalid X-Amz-Expires"))?;
+        if expires <= 0 || expires > 604_800 {
+            return Err(err(
+                403,
+                "AccessDenied",
+                "X-Amz-Expires must be between 1 and 604800 seconds",
+            ));
+        }
         let now = unix_now();
         if now > req_ts + expires || req_ts > now + 86400 {
             return Err(err(403, "AccessDenied", "Request has expired"));
@@ -197,7 +222,12 @@ pub fn verify_request(req: &Request, cfg: &AuthConfig) -> Result<(), AuthError> 
                 "The request signature we calculated does not match the signature you provided",
             ));
         }
-        return Ok(());
+        return Ok(Identity::Owner);
+    }
+
+    if has_oss_v1_q {
+        verify_oss_v1_presign(req, cfg, &query, oss_canon_base)?;
+        return Ok(Identity::Owner);
     }
 
     // SigV2 query-string presigned URLs (some S3 clients default to SigV2 over plain HTTP).
@@ -273,14 +303,59 @@ pub fn verify_request(req: &Request, cfg: &AuthConfig) -> Result<(), AuthError> 
                 "The request signature we calculated does not match the signature you provided",
             ));
         }
-        return Ok(());
+        return Ok(Identity::Owner);
     }
 
-    let auth_header = req
+    let auth_header_owned = req
         .headers()
         .get("authorization")
         .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string())
         .ok_or_else(|| err(403, "AccessDenied", "Missing Authorization header"))?;
+    let auth_header = auth_header_owned.as_str();
+
+    if let Some(rest) = auth_header.strip_prefix("OSS ") {
+        if !oss_v1 {
+            return Err(err(
+                400,
+                "InvalidArgument",
+                "Unsupported Authorization scheme",
+            ));
+        }
+        let (ak, sig) = rest
+            .split_once(':')
+            .ok_or_else(|| err(400, "InvalidArgument", "Invalid OSS Authorization format"))?;
+        let ak = ak.trim();
+        if ak != cfg.access_key {
+            return Err(err(
+                403,
+                "InvalidAccessKeyId",
+                "The AccessKey ID you provided does not exist",
+            ));
+        }
+        let date = header_string_oss(req, "x-oss-date")
+            .or_else(|| header_string_oss(req, "date"))
+            .ok_or_else(|| err(403, "AccessDenied", "Missing Date header"))?;
+        let ts = parse_http_date_unix(&date)
+            .ok_or_else(|| err(403, "AccessDenied", "Invalid Date header format"))?;
+        if (unix_now() - ts).abs() > 900 {
+            return Err(err(
+                403,
+                "RequestTimeTooSkewed",
+                "The difference between the request time and the current time is too large.",
+            ));
+        }
+        let string_to_sign = oss_string_to_sign(req, &date, oss_canon_base);
+        let expected = hmac_sha1_b64(&cfg.secret_key, string_to_sign.as_bytes());
+        if !constant_time_eq(expected.as_bytes(), sig.trim().as_bytes()) {
+            return Err(err(
+                403,
+                "SignatureDoesNotMatch",
+                "The request signature we calculated does not match the signature you provided",
+            ));
+        }
+        return Ok(Identity::Owner);
+    }
 
     let Some((ak, cred_date, cred_region, signed_names, expected_sig)) =
         parse_authorization(auth_header)
@@ -347,5 +422,160 @@ pub fn verify_request(req: &Request, cfg: &AuthConfig) -> Result<(), AuthError> 
         ));
     }
 
+    Ok(Identity::Owner)
+}
+
+fn header_string_oss(req: &Request, name: &str) -> Option<String> {
+    req.headers()
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn hmac_sha1_b64(secret: &str, msg: &[u8]) -> String {
+    let mut mac = <Hmac<Sha1> as Mac>::new_from_slice(secret.as_bytes()).unwrap();
+    mac.update(msg);
+    base64::engine::general_purpose::STANDARD.encode(mac.finalize().into_bytes())
+}
+
+fn is_oss_subresource(k: &str) -> bool {
+    if k.starts_with("response-") || k.starts_with("x-oss-ac-") {
+        return matches!(
+            k,
+            "response-content-type"
+                | "response-content-language"
+                | "response-expires"
+                | "response-cache-control"
+                | "response-content-disposition"
+                | "response-content-encoding"
+        ) || k.starts_with("x-oss-ac-");
+    }
+    matches!(
+        k,
+        "acl"
+            | "append"
+            | "bucketInfo"
+            | "callback"
+            | "callback-var"
+            | "cname"
+            | "comp"
+            | "cors"
+            | "delete"
+            | "img"
+            | "lifecycle"
+            | "live"
+            | "location"
+            | "logging"
+            | "objectMeta"
+            | "partNumber"
+            | "policy"
+            | "position"
+            | "qos"
+            | "referer"
+            | "replication"
+            | "replicationLocation"
+            | "replicationProgress"
+            | "restore"
+            | "security-token"
+            | "status"
+            | "style"
+            | "styleName"
+            | "symlink"
+            | "tagging"
+            | "uploadId"
+            | "uploads"
+            | "versionId"
+            | "versioning"
+            | "website"
+            | "worm"
+            | "x-oss-process"
+    )
+}
+
+fn oss_canonical_resource(req: &Request, base: &str) -> String {
+    let mut map: BTreeMap<String, String> = BTreeMap::new();
+    for (k, v) in req.query_pairs() {
+        if is_oss_subresource(&k) {
+            map.insert(k.clone(), v.clone());
+        }
+    }
+    if map.is_empty() {
+        return base.to_string();
+    }
+    let qs: Vec<String> = map
+        .into_iter()
+        .map(|(k, v)| if v.is_empty() { k } else { format!("{k}={v}") })
+        .collect();
+    format!("{base}?{}", qs.join("&"))
+}
+
+fn oss_string_to_sign(req: &Request, date_field: &str, base: &str) -> String {
+    let mut oss_h: Vec<(String, String)> = Vec::new();
+    for (k, v) in req.headers().iter() {
+        let kl = k.as_str().to_ascii_lowercase();
+        if kl.starts_with("x-oss-") {
+            if let Ok(vs) = v.to_str() {
+                oss_h.push((kl, vs.trim().to_string()));
+            }
+        }
+    }
+    oss_h.sort_by(|a, b| a.0.cmp(&b.0));
+    oss_h.dedup_by(|a, b| a.0 == b.0);
+    let canon_oss: String = oss_h.iter().map(|(k, v)| format!("{k}:{v}\n")).collect();
+    let md5 = header_string_oss(req, "content-md5").unwrap_or_default();
+    let ctype = header_string_oss(req, "content-type").unwrap_or_default();
+    let canon_res = oss_canonical_resource(req, base);
+    format!(
+        "{}\n{}\n{}\n{}\n{}{}",
+        req.method().as_str(),
+        md5,
+        ctype,
+        date_field,
+        canon_oss,
+        canon_res
+    )
+}
+
+fn verify_oss_v1_presign(
+    req: &Request,
+    cfg: &AuthConfig,
+    query: &[(String, String)],
+    base: &str,
+) -> Result<(), AuthError> {
+    let get_q = |name: &str| {
+        query
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.clone())
+    };
+    let ak = get_q("OSSAccessKeyId")
+        .ok_or_else(|| err(403, "AccessDenied", "Missing OSSAccessKeyId"))?;
+    if ak != cfg.access_key {
+        return Err(err(
+            403,
+            "InvalidAccessKeyId",
+            "The AccessKey ID you provided does not exist",
+        ));
+    }
+    let expires_str =
+        get_q("Expires").ok_or_else(|| err(403, "AccessDenied", "Missing Expires"))?;
+    let expires_ts: i64 = expires_str
+        .trim()
+        .parse()
+        .map_err(|_| err(403, "AccessDenied", "Invalid Expires parameter"))?;
+    if unix_now() > expires_ts {
+        return Err(err(403, "AccessDenied", "Request has expired"));
+    }
+    let sig = get_q("Signature").ok_or_else(|| err(403, "AccessDenied", "Missing Signature"))?;
+    let string_to_sign = oss_string_to_sign(req, expires_str.trim(), base);
+    let expected = hmac_sha1_b64(&cfg.secret_key, string_to_sign.as_bytes());
+    if !constant_time_eq(expected.as_bytes(), sig.trim().as_bytes()) {
+        return Err(err(
+            403,
+            "SignatureDoesNotMatch",
+            "The request signature we calculated does not match the signature you provided",
+        ));
+    }
     Ok(())
 }

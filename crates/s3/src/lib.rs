@@ -1,10 +1,19 @@
 pub mod auth;
 mod checksum;
 mod cors;
+mod guard;
+mod lifecycle;
 mod listing;
 mod multipart;
 mod object;
+mod policy;
 mod post;
+mod profile;
+mod tagging;
+
+pub use guard::{FaultConfig, KeyLock, LimitsConfig};
+pub use lifecycle::LifecycleRunStats;
+pub use profile::{EmulateProfile, FeatureFlags};
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -51,6 +60,7 @@ pub struct S3Error {
     pub code: String,
     pub message: String,
     pub resource: String,
+    pub header_name: Option<String>,
 }
 
 impl S3Error {
@@ -60,7 +70,13 @@ impl S3Error {
             code: code.to_string(),
             message: message.to_string(),
             resource: String::new(),
+            header_name: None,
         }
+    }
+
+    pub(crate) fn with_header_name(mut self, name: &str) -> Self {
+        self.header_name = Some(name.to_string());
+        self
     }
 
     pub(crate) fn with_res(mut self, r: String) -> Self {
@@ -99,9 +115,13 @@ impl S3Error {
                 .unwrap_or_else(|_| http::Response::new(Body::empty()));
         }
         let xml = format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error>{}{}{}{}</Error>",
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error>{}{}{}{}{}</Error>",
             xml_tag("Code", &self.code),
             xml_tag("Message", &self.message),
+            self.header_name
+                .as_deref()
+                .map(|h| xml_tag("Header", h))
+                .unwrap_or_default(),
             if self.resource.is_empty() {
                 String::new()
             } else {
@@ -143,6 +163,10 @@ pub(crate) struct ObjectMeta {
     pub checksum_type: Option<String>,
     #[serde(default)]
     pub part_checksums: Vec<String>,
+    #[serde(default)]
+    pub tags: BTreeMap<String, String>,
+    #[serde(default)]
+    pub crc64ecma: Option<u64>,
 }
 
 fn default_content_type() -> String {
@@ -175,6 +199,8 @@ pub(crate) struct UploadInfo {
     pub checksum_algorithm: Option<String>,
     #[serde(default)]
     pub checksum_type: Option<String>,
+    #[serde(default)]
+    pub tags: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -184,6 +210,8 @@ pub(crate) struct PartMeta {
     pub key: String,
     #[serde(default)]
     pub checksum_value: Option<String>,
+    #[serde(default)]
+    pub crc64ecma: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -202,6 +230,14 @@ pub struct S3Server {
     pub max_object_size: u64,
     pub cors_origin: String,
     pub location_constraint: String,
+    pub limits: guard::LimitsConfig,
+    pub fault: guard::FaultConfig,
+    pub lifecycle_auto_run: bool,
+    pub lifecycle_interval_secs: u64,
+    pub public_read_buckets: Vec<String>,
+    pub virtual_host_suffix: Option<String>,
+    pub features: FeatureFlags,
+    pub profile_header_switch: bool,
 }
 
 impl S3Server {
@@ -233,13 +269,63 @@ impl S3Server {
             allow_anonymous,
             min_part_size,
         )
-        .with_env_extras()
     }
 
     fn with_env_extras(mut self) -> Self {
         self.cors_origin = std::env::var("S3_CORS_ORIGIN").unwrap_or_else(|_| "*".to_string());
         self.location_constraint =
             std::env::var("S3_LOCATION_CONSTRAINT").unwrap_or_else(|_| "default".to_string());
+        let env_u64 = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<u64>().ok());
+        self.limits.max_bucket_bytes = env_u64("S3_MAX_BUCKET_BYTES").unwrap_or(0);
+        self.limits.max_bucket_objects = env_u64("S3_MAX_BUCKET_OBJECTS").unwrap_or(0);
+        self.limits.max_total_bytes = env_u64("S3_MAX_TOTAL_BYTES").unwrap_or(0);
+        self.limits.max_active_multipart_uploads = env_u64("S3_MAX_MULTIPART_UPLOADS").unwrap_or(0);
+        if let Some(v) = env_u64("S3_MAX_PARTS_PER_UPLOAD") {
+            self.limits.max_parts_per_upload = v.clamp(1, 10_000) as u32;
+        }
+        self.limits.key_locks = !matches!(
+            std::env::var("S3_KEY_LOCKS").as_deref(),
+            Ok("0") | Ok("false") | Ok("FALSE")
+        );
+        self.limits.key_lock_timeout_ms = env_u64("S3_KEY_LOCK_TIMEOUT_MS").unwrap_or(10_000);
+        self.limits.key_lock_stale_ms = env_u64("S3_KEY_LOCK_STALE_MS").unwrap_or(60_000);
+
+        let fault_enabled = matches!(
+            std::env::var("S3_FAULT_INJECTION").as_deref(),
+            Ok("1") | Ok("true") | Ok("TRUE")
+        );
+        self.fault = guard::FaultConfig::from_env_str(
+            fault_enabled,
+            std::env::var("S3_FAULT_RULES").ok().as_deref(),
+        );
+        self.lifecycle_auto_run = !matches!(
+            std::env::var("S3_LIFECYCLE_AUTO_RUN").as_deref(),
+            Ok("0") | Ok("false") | Ok("FALSE")
+        );
+        self.lifecycle_interval_secs = env_u64("S3_LIFECYCLE_INTERVAL_SECS").unwrap_or(60);
+        self.public_read_buckets = std::env::var("S3_PUBLIC_READ_BUCKETS")
+            .ok()
+            .map(|s| {
+                s.split(',')
+                    .map(|b| b.trim().to_string())
+                    .filter(|b| !b.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.features = FeatureFlags::from_env();
+        self.profile_header_switch = !matches!(
+            std::env::var("S3_PROFILE_HEADER_SWITCH").as_deref(),
+            Ok("0") | Ok("false") | Ok("FALSE")
+        );
+        self.virtual_host_suffix = std::env::var("S3_VIRTUAL_HOST_SUFFIX")
+            .ok()
+            .map(|s| {
+                s.trim()
+                    .trim_start_matches('.')
+                    .trim_end_matches('.')
+                    .to_ascii_lowercase()
+            })
+            .filter(|s| !s.is_empty());
         self
     }
 
@@ -264,10 +350,18 @@ impl S3Server {
             },
             min_part_size,
             max_object_size: 5 * 1024 * 1024 * 1024,
-            cors_origin: std::env::var("S3_CORS_ORIGIN").unwrap_or_else(|_| "*".to_string()),
-            location_constraint: std::env::var("S3_LOCATION_CONSTRAINT")
-                .unwrap_or_else(|_| "default".to_string()),
+            cors_origin: String::new(),
+            location_constraint: String::new(),
+            limits: guard::LimitsConfig::default(),
+            fault: guard::FaultConfig::default(),
+            lifecycle_auto_run: true,
+            lifecycle_interval_secs: 60,
+            public_read_buckets: Vec::new(),
+            virtual_host_suffix: None,
+            features: FeatureFlags::for_profile(EmulateProfile::S3),
+            profile_header_switch: true,
         }
+        .with_env_extras()
     }
 
     pub(crate) fn buckets_dir(&self) -> PathBuf {
@@ -336,12 +430,139 @@ impl S3Server {
         }
     }
 
-    pub fn handle(&self, mut req: web::Request) -> http::Response<Body> {
+    fn virtual_host_bucket(&self, req: &web::Request) -> Option<String> {
+        let sfx = self.virtual_host_suffix.as_ref()?;
+        let host_raw = header_string(req, "host")?;
+        let host = host_raw
+            .trim()
+            .to_ascii_lowercase()
+            .split(':')
+            .next()
+            .unwrap_or("")
+            .to_string();
+        let suffix_dot = format!(".{sfx}");
+        let vbucket = host.strip_suffix(&suffix_dot)?;
+        if vbucket.is_empty() || vbucket.contains('.') {
+            return None;
+        }
+        Some(vbucket.to_string())
+    }
+
+    pub(crate) fn extract_request_bucket_key(
+        &self,
+        req: &web::Request,
+    ) -> (Option<String>, Option<String>) {
+        if let Some(vbucket) = self.virtual_host_bucket(req) {
+            let raw_path = req.path();
+            let rel_raw = if self.s3_prefix.is_empty() {
+                raw_path.trim_start_matches('/').to_string()
+            } else if raw_path == self.s3_prefix {
+                String::new()
+            } else if let Some(r) = raw_path.strip_prefix(&format!("{}/", self.s3_prefix)) {
+                r.to_string()
+            } else {
+                return self.extract_bucket_key(raw_path);
+            };
+            let key = percent_decode(&rel_raw, false);
+            return (Some(vbucket), if key.is_empty() { None } else { Some(key) });
+        }
+        self.extract_bucket_key(req.path())
+    }
+
+    pub fn features_for(&self, req: &web::Request) -> FeatureFlags {
+        profile::features_for_request(&self.features, req, self.profile_header_switch)
+    }
+
+    fn oss_canonical_base(
+        &self,
+        req: &web::Request,
+        bucket: Option<&str>,
+        key: Option<&str>,
+    ) -> String {
+        let raw_path = req.path();
+        if self.virtual_host_bucket(req).is_some() {
+            let rel = if self.s3_prefix.is_empty() {
+                raw_path.trim_start_matches('/').to_string()
+            } else if let Some(r) = raw_path.strip_prefix(&format!("{}/", self.s3_prefix)) {
+                r.to_string()
+            } else {
+                String::new()
+            };
+            let b = bucket.unwrap_or("");
+            return if rel.is_empty() {
+                format!("/{b}/")
+            } else {
+                format!("/{b}/{rel}")
+            };
+        }
+        let rel_raw = if self.s3_prefix.is_empty() {
+            raw_path.trim_start_matches('/').to_string()
+        } else if raw_path == self.s3_prefix {
+            String::new()
+        } else if let Some(r) = raw_path.strip_prefix(&format!("{}/", self.s3_prefix)) {
+            r.to_string()
+        } else {
+            raw_path.trim_start_matches('/').to_string()
+        };
+        match (bucket, key) {
+            (None, _) => "/".to_string(),
+            (Some(b), None) => format!("/{b}/"),
+            (Some(_), Some(_)) => format!("/{rel_raw}"),
+        }
+    }
+
+    pub fn handle(&self, req: web::Request) -> http::Response<Body> {
+        let feats = self.features_for(&req);
+        let is_head = req.method() == http::Method::HEAD;
+        let is_obj_method = matches!(req.method().as_str(), "GET" | "HEAD");
+        let key_opt = self.extract_request_bucket_key(&req).1;
+        let mut resp = self.handle_inner(req);
+        if feats.oss_vendor_headers {
+            let rid = resp
+                .headers()
+                .get("x-amz-request-id")
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.to_ascii_uppercase())
+                .unwrap_or_else(|| random_hex(16).to_ascii_uppercase());
+            object::insert_h(&mut resp, "x-oss-request-id", &rid);
+            object::insert_h(&mut resp, "server", "AliyunOSS");
+            let st = resp.status().as_u16();
+            if is_obj_method && key_opt.is_some() && (st == 200 || st == 206) {
+                object::insert_h(&mut resp, "x-oss-object-type", "Normal");
+                if is_head && st == 200 {
+                    object::insert_h(&mut resp, "x-oss-storage-class", "Standard");
+                }
+            }
+            let is_xml = resp
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .map(|v| v.contains("xml"))
+                .unwrap_or(false);
+            if is_xml && !is_head && st != 304 {
+                let (parts, mut body) = resp.into_parts();
+                let mut raw = Vec::new();
+                if std::io::Read::read_to_end(&mut body, &mut raw).is_ok() {
+                    let ns_decl = format!(" xmlns=\"{S3_XMLNS}\"");
+                    let text = String::from_utf8_lossy(&raw).replace(&ns_decl, "");
+                    let bytes = text.into_bytes();
+                    let mut rebuilt = http::Response::from_parts(parts, Body::from(bytes.clone()));
+                    object::insert_h(&mut rebuilt, "content-length", &bytes.len().to_string());
+                    resp = rebuilt;
+                } else {
+                    resp = http::Response::from_parts(parts, body);
+                }
+            }
+        }
+        resp
+    }
+
+    fn handle_inner(&self, mut req: web::Request) -> http::Response<Body> {
         let request_id = random_hex(16);
         let is_head = req.method() == http::Method::HEAD;
         let _ = fs::create_dir_all(self.buckets_dir());
 
-        let (bucket_hint, key_hint) = self.extract_bucket_key(req.path());
+        let (bucket_hint, key_hint) = self.extract_request_bucket_key(&req);
 
         if req.method() == http::Method::OPTIONS {
             let mut resp = cors::handle_preflight(self, &req);
@@ -349,21 +570,42 @@ impl S3Server {
             return resp;
         }
 
-        // POST form uploads on /<bucket> carry their own policy/signature authentication.
-        let is_form_post =
-            req.method() == http::Method::POST && key_hint.is_none() && bucket_hint.is_some();
+        let q_pairs: Vec<(String, String)> = req.query_pairs().to_vec();
+        let is_form_post = req.method() == http::Method::POST
+            && key_hint.is_none()
+            && bucket_hint.is_some()
+            && !q_pairs.iter().any(|(k, _)| {
+                matches!(
+                    k.as_str(),
+                    "delete" | "uploads" | "uploadId" | "lifecycle-run" | "tagging"
+                )
+            });
 
+        let feats = self.features_for(&req);
+        let mut identity = policy::Identity::Anonymous;
         if !is_form_post {
-            if let Err(ae) = auth::verify_request(&req, &self.auth) {
-                let e =
-                    S3Error::new(ae.status, &ae.code, &ae.message).with_res(req.path().to_string());
+            let oss_base =
+                self.oss_canonical_base(&req, bucket_hint.as_deref(), key_hint.as_deref());
+            match auth::verify_request(&req, &self.auth, feats.oss_v1_auth, &oss_base) {
+                Ok(id) => identity = id,
+                Err(ae) => {
+                    let e = S3Error::new(ae.status, &ae.code, &ae.message)
+                        .with_res(req.path().to_string());
+                    let mut resp = e.to_response(is_head, &request_id);
+                    cors::apply_cors(self, bucket_hint.as_deref(), &req, &mut resp);
+                    return resp;
+                }
+            }
+            if let Err(e) =
+                self.authorize_request(identity, &req, bucket_hint.as_deref(), key_hint.as_deref())
+            {
                 let mut resp = e.to_response(is_head, &request_id);
                 cors::apply_cors(self, bucket_hint.as_deref(), &req, &mut resp);
                 return resp;
             }
         }
 
-        let route_result = self.route(&mut req);
+        let route_result = self.route(&mut req, bucket_hint.clone(), key_hint, identity);
         let mut resp = match route_result {
             Ok(r) => r,
             Err(e) => e.to_response(is_head, &request_id),
@@ -373,7 +615,13 @@ impl S3Server {
         resp
     }
 
-    fn route(&self, req: &mut web::Request) -> Result<http::Response<Body>, S3Error> {
+    fn route(
+        &self,
+        req: &mut web::Request,
+        bucket_hint: Option<String>,
+        key_hint: Option<String>,
+        identity: policy::Identity,
+    ) -> Result<http::Response<Body>, S3Error> {
         let raw_path = req.path().to_string();
         if !self.s3_prefix.is_empty()
             && raw_path != self.s3_prefix
@@ -386,19 +634,17 @@ impl S3Server {
             )
             .with_res(raw_path));
         }
-        let (bucket_opt, key_opt) = self.extract_bucket_key(&raw_path);
-        let bucket = bucket_opt.filter(|b| !b.is_empty());
+        let bucket = bucket_hint.filter(|b| !b.is_empty());
+        let key_opt = key_hint;
         let method = req.method().as_str().to_string();
 
+        let feats = self.features_for(req);
         let q: Vec<(String, String)> = req.query_pairs().to_vec();
         let has_q = |name: &str| q.iter().any(|(k, _)| k == name);
         let get_q = |name: &str| q.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone());
         let has_noncore_subresource = [
             "acl",
-            "policy",
             "policyStatus",
-            "tagging",
-            "lifecycle",
             "logging",
             "versioning",
             "replication",
@@ -430,6 +676,9 @@ impl S3Server {
                     .map(|k| format!("/{k}"))
                     .unwrap_or_default()
             );
+            if method == "GET" {
+                self.maybe_auto_run_lifecycle(&bucket);
+            }
             if let Some(key) = key_opt {
                 if !is_valid_object_key(&key) {
                     return Err(S3Error::new(
@@ -441,7 +690,9 @@ impl S3Server {
                 }
                 return match method.as_str() {
                     "GET" => {
-                        if has_q("attributes")
+                        if has_q("tagging") {
+                            self.get_object_tagging(req, &bucket, &key, &res_path)
+                        } else if has_q("attributes")
                             || req.headers().get("x-amz-object-attributes").is_some()
                         {
                             self.get_object_attributes(&req, &bucket, &key, &res_path)
@@ -452,9 +703,9 @@ impl S3Server {
                             let pn: u32 = get_q("partNumber")
                                 .and_then(|s| s.parse().ok())
                                 .unwrap_or(0);
-                            self.get_or_head_part(&req, &bucket, &key, pn, false)
+                            self.get_or_head_part(&req, &bucket, &key, pn, false, identity)
                         } else {
-                            self.get_or_head_object(req, &bucket, &key, false)
+                            self.get_or_head_object(req, &bucket, &key, false, identity)
                         }
                     }
                     "HEAD" => {
@@ -462,23 +713,31 @@ impl S3Server {
                             let pn: u32 = get_q("partNumber")
                                 .and_then(|s| s.parse().ok())
                                 .unwrap_or(0);
-                            self.get_or_head_part(req, &bucket, &key, pn, true)
+                            self.get_or_head_part(req, &bucket, &key, pn, true, identity)
                         } else {
-                            self.get_or_head_object(req, &bucket, &key, true)
+                            self.get_or_head_object(req, &bucket, &key, true, identity)
                         }
                     }
                     "PUT" => {
-                        if has_q("partNumber") && has_q("uploadId") {
+                        if has_q("tagging") {
+                            self.put_object_tagging(req, &bucket, &key, &res_path)
+                        } else if has_q("partNumber") && has_q("uploadId") {
                             let pn: u32 = get_q("partNumber")
                                 .and_then(|s| s.parse().ok())
                                 .unwrap_or(0);
                             let uid = get_q("uploadId").unwrap_or_default();
-                            if req.headers().get("x-amz-copy-source").is_some() {
+                            if req.headers().get("x-amz-copy-source").is_some()
+                                || (feats.oss_copy_headers
+                                    && req.headers().get("x-oss-copy-source").is_some())
+                            {
                                 self.upload_part_copy(req, &bucket, &key, &uid, pn, &res_path)
                             } else {
                                 self.upload_part(req, &bucket, &key, &uid, pn, &res_path)
                             }
-                        } else if req.headers().get("x-amz-copy-source").is_some() {
+                        } else if req.headers().get("x-amz-copy-source").is_some()
+                            || (feats.oss_copy_headers
+                                && req.headers().get("x-oss-copy-source").is_some())
+                        {
                             self.copy_object(req, &bucket, &key, &res_path)
                         } else if has_q("acl") {
                             Err(S3Error::new(
@@ -504,7 +763,9 @@ impl S3Server {
                         }
                     }
                     "DELETE" => {
-                        if has_q("uploadId") {
+                        if has_q("tagging") {
+                            self.delete_object_tagging(&bucket, &key, &res_path)
+                        } else if has_q("uploadId") {
                             let uid = get_q("uploadId").unwrap_or_default();
                             self.abort_multipart_upload(&bucket, &key, &uid)
                         } else {
@@ -522,6 +783,15 @@ impl S3Server {
 
             // Bucket-level operations with explicit subresources.
             if method == "GET" {
+                if has_q("tagging") {
+                    return self.get_bucket_tagging(&bucket, &res_path);
+                }
+                if has_q("policy") {
+                    return self.get_bucket_policy(&bucket, &res_path);
+                }
+                if has_q("lifecycle") {
+                    return self.get_bucket_lifecycle(&bucket, &res_path);
+                }
                 if has_q("cors") {
                     return self.get_bucket_cors(&bucket);
                 }
@@ -550,6 +820,15 @@ impl S3Server {
                 return self.head_bucket(&bucket, &res_path);
             }
             if method == "PUT" {
+                if has_q("tagging") {
+                    return self.put_bucket_tagging(req, &bucket, &res_path);
+                }
+                if has_q("policy") {
+                    return self.put_bucket_policy(req, &bucket, &res_path);
+                }
+                if has_q("lifecycle") {
+                    return self.put_bucket_lifecycle(req, &bucket, &res_path);
+                }
                 if has_q("cors") {
                     return self.put_bucket_cors(req, &bucket);
                 }
@@ -566,6 +845,15 @@ impl S3Server {
                 return self.create_bucket(req, &bucket, &res_path);
             }
             if method == "DELETE" {
+                if has_q("tagging") {
+                    return self.delete_bucket_tagging(&bucket, &res_path);
+                }
+                if has_q("policy") {
+                    return self.delete_bucket_policy(&bucket, &res_path);
+                }
+                if has_q("lifecycle") {
+                    return self.delete_bucket_lifecycle(&bucket, &res_path);
+                }
                 if has_q("cors") {
                     return self.delete_bucket_cors(&bucket);
                 }
@@ -582,6 +870,9 @@ impl S3Server {
                 return self.delete_bucket(&bucket);
             }
             if method == "POST" {
+                if has_q("lifecycle-run") {
+                    return self.run_lifecycle_now(&bucket, &res_path);
+                }
                 if has_q("delete") {
                     return self.delete_objects_batch(req, &bucket, &res_path);
                 }
@@ -693,6 +984,10 @@ impl S3Server {
         let _ = fs::remove_file(self.cors_path(bucket));
         let _ = fs::remove_file(self.pab_path(bucket));
         let _ = fs::remove_file(self.location_path(bucket));
+        let _ = fs::remove_file(self.bucket_tagging_path(bucket));
+        let _ = fs::remove_file(self.policy_path(bucket));
+        let _ = fs::remove_file(self.lifecycle_path(bucket));
+        let _ = fs::remove_file(self.lifecycle_state_path(bucket));
         Ok(http::Response::builder()
             .status(204)
             .body(Body::empty())
@@ -787,6 +1082,7 @@ impl S3Server {
     }
 
     pub(crate) fn read_object_meta(&self, bucket: &str, key: &str) -> ObjectMeta {
+        self.recover_object_txn(bucket, key);
         let p = self.meta_path(bucket, key);
         if let Ok(raw) = fs::read_to_string(&p) {
             if let Ok(m) = serde_json::from_str::<ObjectMeta>(&raw) {
@@ -800,7 +1096,7 @@ impl S3Server {
         }
     }
 
-    pub(crate) fn write_object_meta(&self, bucket: &str, meta: &ObjectMeta) -> Result<(), S3Error> {
+    pub(crate) fn write_meta_direct(&self, bucket: &str, meta: &ObjectMeta) -> Result<(), S3Error> {
         let dir = self.meta_bucket_dir(bucket);
         fs::create_dir_all(&dir).map_err(|e| map_fs_err(e, &meta.key))?;
         let dst = self.meta_path(bucket, &meta.key);
@@ -907,14 +1203,41 @@ pub(crate) fn xml_response(status: u16, xml: String) -> http::Response<Body> {
         .unwrap_or_else(|_| http::Response::new(Body::empty()))
 }
 
+pub(crate) fn write_file_atomic(
+    path: &std::path::Path,
+    bytes: &[u8],
+    res: &str,
+) -> Result<(), S3Error> {
+    let dir = path
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+    fs::create_dir_all(&dir).map_err(|e| map_fs_err(e, res))?;
+    let tmp = dir.join(format!("{TMP_PREFIX}{}", random_hex(8)));
+    fs::write(&tmp, bytes).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        map_fs_err(e, res)
+    })?;
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        map_fs_err(e, res)
+    })
+}
+
 pub(crate) fn map_fs_err(e: io::Error, res: &str) -> S3Error {
-    let (status, code) = match e.kind() {
+    let mut mapped = match e.kind() {
         io::ErrorKind::NotFound => (404, "NoSuchKey"),
         io::ErrorKind::AlreadyExists => (409, "BucketAlreadyExists"),
         io::ErrorKind::PermissionDenied => (403, "AccessDenied"),
+        io::ErrorKind::StorageFull => (507, "InsufficientStorage"),
         _ => (500, "InternalError"),
     };
-    S3Error::new(status, code, &format!("{e}")).with_res(res.to_string())
+    if mapped.1 == "InternalError"
+        && (e.raw_os_error() == Some(28) || e.to_string().contains("No space left"))
+    {
+        mapped = (507, "InsufficientStorage");
+    }
+    S3Error::new(mapped.0, mapped.1, &format!("{e}")).with_res(res.to_string())
 }
 
 pub(crate) fn read_small_body(req: &mut web::Request, max: u64) -> Result<Vec<u8>, S3Error> {
@@ -957,7 +1280,10 @@ pub(crate) fn user_metadata_from_headers(req: &web::Request) -> BTreeMap<String,
     let mut m = BTreeMap::new();
     for (k, v) in req.headers().iter() {
         let name = k.as_str().to_ascii_lowercase();
-        if let Some(suffix) = name.strip_prefix("x-amz-meta-") {
+        let suffix_opt = name
+            .strip_prefix("x-amz-meta-")
+            .or_else(|| name.strip_prefix("x-oss-meta-"));
+        if let Some(suffix) = suffix_opt {
             m.insert(
                 suffix.to_string(),
                 String::from_utf8_lossy(v.as_bytes()).into_owned(),
@@ -991,7 +1317,7 @@ pub(crate) fn parse_http_date_unix(s: &str) -> Option<i64> {
     Some(days * 86400 + hms[0] as i64 * 3600 + hms[1] as i64 * 60 + hms[2] as i64)
 }
 
-fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+pub(crate) fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     let y = y - if m <= 2 { 1 } else { 0 };
     let era = y.div_euclid(400);
     let yoe = y - era * 400;

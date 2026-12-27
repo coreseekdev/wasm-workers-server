@@ -178,16 +178,20 @@ def classify(rows):
         nodeid = row["nodeid"]
         marks = set(row["markers"])
         reasons = []
+        func_name = nodeid.split("::")[-1].split("[")[0]
+        restored = func_name in getattr(core_exclusions, "SUPPORTED_EXTENDED_TESTS", frozenset())
+        restorable = getattr(core_exclusions, "RESTORABLE_GROUP_RULES", frozenset())
         for marker, reason in core_exclusions.MARKER_RULES:
-            if marker in marks:
-                reasons.append({"rule": f"marker:{marker}", "reason": reason})
+            rule_id = f"marker:{marker}"
+            if marker in marks and not (restored and rule_id in restorable):
+                reasons.append({"rule": rule_id, "reason": reason})
         for fname, reason in core_exclusions.EXCLUDED_FILE_RULES:
             if nodeid.startswith(fname + "::") or f"/{fname}::" in nodeid:
                 reasons.append({"rule": f"file:{fname}", "reason": reason})
         for pat, reason in core_exclusions.NAME_RULES:
-            if re.search(pat, nodeid, re.IGNORECASE):
-                reasons.append({"rule": f"name:{pat}", "reason": reason})
-        func_name = nodeid.split("::")[-1].split("[")[0]
+            rule_id = f"name:{pat}"
+            if re.search(pat, nodeid, re.IGNORECASE) and not (restored and rule_id in restorable):
+                reasons.append({"rule": rule_id, "reason": reason})
         if func_name in core_exclusions.EXACT_ACL_TESTS:
             reasons.append({"rule": "ast:acl_dependent", "reason": core_exclusions.EXACT_REASONS["acl"]})
         if func_name in core_exclusions.EXACT_VERSIONING_TESTS:
@@ -274,6 +278,7 @@ def main():
                 sys.stdout.write(line)
                 sys.stdout.flush()
                 lf.write(line)
+                lf.flush()
             rc = p.wait()
     finally:
         stop_managed_server(proc, log_f)

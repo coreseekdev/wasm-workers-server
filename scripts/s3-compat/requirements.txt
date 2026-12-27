@@ -1,0 +1,2 @@
+-r ../../vendor/s3-tests/requirements.txt
+oss2>=2.19,<3

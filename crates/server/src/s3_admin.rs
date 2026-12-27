@@ -21,6 +21,21 @@ pub struct EnableS3Request {
     pub region: Option<String>,
     pub allow_anonymous: Option<bool>,
     pub data_dir: Option<String>,
+    pub max_bucket_bytes: Option<u64>,
+    pub max_bucket_objects: Option<u64>,
+    pub max_total_bytes: Option<u64>,
+    pub max_multipart_uploads: Option<u64>,
+    pub max_parts_per_upload: Option<u32>,
+    pub key_locks: Option<bool>,
+    pub key_lock_timeout_ms: Option<u64>,
+    pub lifecycle_auto_run: Option<bool>,
+    pub lifecycle_interval_secs: Option<u64>,
+    pub public_read_buckets: Option<String>,
+    pub virtual_host_suffix: Option<String>,
+    pub fault_injection: Option<bool>,
+    pub fault_rules: Option<String>,
+    pub profile: Option<String>,
+    pub feature_flags: Option<std::collections::BTreeMap<String, bool>>,
 }
 
 /// Normalizes the S3 path prefix. `"/"` or `""` selects root mounting (`S3_PREFIX = ""`).
@@ -80,13 +95,76 @@ fn build_s3_config_toml(
     } else {
         "0"
     };
-    format!(
+    let mut out = format!(
         "name = \"wws-s3\"\nversion = \"1\"\n\n[storage]\ndata_dir = {data_dir}\n\n[limits]\nrequest_timeout_ms = 120000\n\n[vars]\nS3_ROOT = \"/data\"\nS3_PREFIX = {}\nS3_ACCESS_KEY = {}\nS3_SECRET_KEY = {}\nS3_REGION = {}\nS3_ALLOW_ANONYMOUS = \"{allow_anon}\"\n",
         toml_str(prefix),
         toml_str(access_key),
         toml_str(secret_key),
         toml_str(region),
-    )
+    );
+    let fmt_u64 =
+        |key: &str, v: Option<u64>| v.map(|v| format!("{key} = \"{v}\"\n")).unwrap_or_default();
+    out.push_str(&fmt_u64("S3_MAX_BUCKET_BYTES", req.max_bucket_bytes));
+    out.push_str(&fmt_u64("S3_MAX_BUCKET_OBJECTS", req.max_bucket_objects));
+    out.push_str(&fmt_u64("S3_MAX_TOTAL_BYTES", req.max_total_bytes));
+    out.push_str(&fmt_u64(
+        "S3_MAX_MULTIPART_UPLOADS",
+        req.max_multipart_uploads,
+    ));
+    out.push_str(&fmt_u64(
+        "S3_MAX_PARTS_PER_UPLOAD",
+        req.max_parts_per_upload.map(|v| v as u64),
+    ));
+    out.push_str(&fmt_u64("S3_KEY_LOCK_TIMEOUT_MS", req.key_lock_timeout_ms));
+    if let Some(v) = req.key_locks {
+        let s = if v { "1" } else { "0" };
+        out.push_str(&format!("S3_KEY_LOCKS = \"{s}\"\n"));
+    }
+    if let Some(v) = req.lifecycle_auto_run {
+        let s = if v { "1" } else { "0" };
+        out.push_str(&format!("S3_LIFECYCLE_AUTO_RUN = \"{s}\"\n"));
+    }
+    out.push_str(&fmt_u64(
+        "S3_LIFECYCLE_INTERVAL_SECS",
+        req.lifecycle_interval_secs,
+    ));
+    if let Some(b) = req
+        .public_read_buckets
+        .as_deref()
+        .filter(|b| !b.trim().is_empty())
+    {
+        out.push_str(&format!("S3_PUBLIC_READ_BUCKETS = {}\n", toml_str(b)));
+    }
+    if let Some(vh) = req
+        .virtual_host_suffix
+        .as_deref()
+        .filter(|b| !b.trim().is_empty())
+    {
+        out.push_str(&format!("S3_VIRTUAL_HOST_SUFFIX = {}\n", toml_str(vh)));
+    }
+    if let Some(f) = req.fault_injection {
+        let s = if f { "1" } else { "0" };
+        out.push_str(&format!("S3_FAULT_INJECTION = \"{s}\"\n"));
+    }
+    if let Some(fr) = req.fault_rules.as_deref().filter(|b| !b.trim().is_empty()) {
+        out.push_str(&format!("S3_FAULT_RULES = {}\n", toml_str(fr)));
+    }
+    if let Some(p) = req.profile.as_deref().filter(|b| !b.trim().is_empty()) {
+        out.push_str(&format!("S3_EMULATE_PROFILE = {}\n", toml_str(p)));
+    }
+    if let Some(flags) = &req.feature_flags {
+        for (k, v) in flags {
+            if !k.is_empty()
+                && k.bytes()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
+            {
+                let env_key = format!("S3_FEAT_{}", k.to_ascii_uppercase());
+                let val = if *v { "1" } else { "0" };
+                out.push_str(&format!("{env_key} = \"{val}\"\n"));
+            }
+        }
+    }
+    out
 }
 
 fn bad_request(msg: String) -> HttpResponse {
@@ -248,6 +326,39 @@ mod tests {
         );
         assert_eq!(cfg.storage.data_dir.as_deref(), Some("dir-with-\"quote\""));
         assert_eq!(cfg.limits.request_timeout_ms, 120_000);
+
+        let req_flags = EnableS3Request {
+            profile: Some("oss".to_string()),
+            feature_flags: Some(
+                [
+                    ("multi_range".to_string(), true),
+                    ("put_if_headers".to_string(), false),
+                ]
+                .into_iter()
+                .collect(),
+            ),
+            ..Default::default()
+        };
+        let toml_flags = build_s3_config_toml(&req_flags, "/s3", "ak", "sk", "us-east-1");
+        let cfg_flags: WorkerConfig = toml::from_str(&toml_flags).unwrap();
+        assert_eq!(
+            cfg_flags.vars.get("S3_EMULATE_PROFILE").map(String::as_str),
+            Some("oss")
+        );
+        assert_eq!(
+            cfg_flags
+                .vars
+                .get("S3_FEAT_MULTI_RANGE")
+                .map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            cfg_flags
+                .vars
+                .get("S3_FEAT_PUT_IF_HEADERS")
+                .map(String::as_str),
+            Some("0")
+        );
 
         assert_eq!(norm_prefix(Some("/")).unwrap(), "");
         assert_eq!(s3_patterns(""), vec!["/", "/[...rest]"]);

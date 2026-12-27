@@ -18,6 +18,7 @@ pub(crate) struct TempObjectData {
     pub tmp_path: PathBuf,
     pub md5_hex: String,
     pub checksum_raw_b64: Option<String>,
+    pub crc64ecma: u64,
 }
 
 impl S3Server {
@@ -32,6 +33,31 @@ impl S3Server {
             e.resource = res_path.to_string();
             e
         })?;
+        let feats = self.features_for(req);
+        if !feats.put_if_headers {
+            for h in [
+                "if-modified-since",
+                "if-unmodified-since",
+                "if-match",
+                "if-none-match",
+            ] {
+                if header_string(req, h).is_some() {
+                    let disp = match h {
+                        "if-modified-since" => "If-Modified-Since",
+                        "if-unmodified-since" => "If-Unmodified-Since",
+                        "if-match" => "If-Match",
+                        _ => "If-None-Match",
+                    };
+                    return Err(S3Error::new(
+                        400,
+                        "NotImplemented",
+                        "A header you provided implies functionality that is not implemented.",
+                    )
+                    .with_header_name(disp)
+                    .with_res(res_path.to_string()));
+                }
+            }
+        }
 
         // Validate Content-Length header if present.
         if let Some(cl) = req.headers().get("content-length") {
@@ -72,7 +98,25 @@ impl S3Server {
         } else {
             None
         };
+        if feats.forbid_overwrite_oss
+            && header_string(req, "x-oss-forbid-overwrite")
+                .map(|v| v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false)
+            && existing_path.is_file()
+        {
+            return Err(S3Error::new(
+                409,
+                "FileAlreadyExists",
+                "The object you specified already exists and cannot be overwritten",
+            )
+            .with_res(res_path.to_string()));
+        }
         eval_put_preconditions(req, existing_meta.as_ref())?;
+
+        let put_tags = header_string(req, "x-amz-tagging")
+            .map(|raw| crate::tagging::parse_tagging_header(&raw))
+            .transpose()?
+            .unwrap_or_default();
 
         let sha_hdr = header_string(req, "x-amz-content-sha256");
         let expected_sha = sha_hdr
@@ -83,12 +127,17 @@ impl S3Server {
             .or_else(|| checksum::requested_checksum_algorithm(req.headers()));
         let expected_cksum = checksum::find_checksum_header(req.headers()).map(|(_, v)| v);
 
-        let tmp_data = self.stream_into_bucket_temp(
-            bucket,
-            req.body_mut(),
-            expected_sha,
-            cksum_algo.as_deref(),
-        )?;
+        let fail_after = self.stream_fault_after_bytes(Some(req));
+        let tmp_data = {
+            let body_reader = req.body_mut();
+            let mut wrapped_reader = crate::guard::FaultReader::new(body_reader, fail_after);
+            self.stream_into_bucket_temp(
+                bucket,
+                &mut wrapped_reader,
+                expected_sha,
+                cksum_algo.as_deref(),
+            )?
+        };
 
         if let Some(exp_md5) = content_md5_raw {
             let mut hasher = Md5::new();
@@ -142,12 +191,20 @@ impl S3Server {
                         part_checksums: Vec::new(),
                         checksum: Some((algo.clone(), computed_b64)),
                         checksum_type: header_string(req, "x-amz-checksum-type"),
+                        tags: put_tags.clone(),
+                        crc64ecma: Some(tmp_data.crc64ecma),
                     };
-                    if let Err(e) = self.commit_temp_object(bucket, key, &tmp_data.tmp_path, &meta)
-                    {
+                    if let Err(e) = self.commit_with_prechecks(
+                        bucket,
+                        key,
+                        &tmp_data.tmp_path,
+                        &meta,
+                        req,
+                        res_path,
+                    ) {
                         return Err(e);
                     }
-                    return self.put_response(&meta, Some(&resp_cksum_header));
+                    return self.put_response(bucket, &meta, Some(&resp_cksum_header), &feats);
                 }
                 Err(_) => {
                     let _ = fs::remove_file(&tmp_data.tmp_path);
@@ -178,19 +235,35 @@ impl S3Server {
             part_checksums: Vec::new(),
             checksum: None,
             checksum_type: None,
+            tags: put_tags,
+            crc64ecma: Some(tmp_data.crc64ecma),
         };
-        self.commit_temp_object(bucket, key, &tmp_data.tmp_path, &meta)?;
-        self.put_response(&meta, None)
+        self.commit_with_prechecks(bucket, key, &tmp_data.tmp_path, &meta, req, res_path)?;
+        self.put_response(bucket, &meta, None, &feats)
     }
 
     fn put_response(
         &self,
+        bucket: &str,
         meta: &ObjectMeta,
         cksum: Option<&(String, String)>,
+        feats: &crate::FeatureFlags,
     ) -> Result<http::Response<Body>, S3Error> {
+        let mtime = fs::metadata(self.object_data_path(bucket, &meta.key))
+            .ok()
+            .map(|md| mtime_secs(&md))
+            .unwrap_or_else(unix_now);
         let mut builder = http::Response::builder()
             .status(200)
             .header("etag", format!("\"{}\"", meta.etag).as_str());
+        if let Some(exp) = self.lifecycle_expiration_header(bucket, &meta.key, mtime, &meta.tags) {
+            builder = builder.header("x-amz-expiration", exp.as_str());
+        }
+        if feats.crc64ecma_header {
+            if let Some(crc) = meta.crc64ecma {
+                builder = builder.header("x-oss-hash-crc64ecma", crc.to_string());
+            }
+        }
         if let Some((h, v)) = cksum {
             builder = builder.header(h.as_str(), v.as_str());
         }
@@ -224,6 +297,7 @@ impl S3Server {
         let mut md5h = Md5::new();
         let mut shah = Sha256::new();
         let mut ckh = checksum_algo.and_then(checksum::AlgoHasher::new);
+        let mut crc64h = checksum::Crc64Ecma::new();
         let mut total = 0u64;
         let mut buf = vec![0u8; 64 * 1024];
         let res: io::Result<()> = (|| {
@@ -244,6 +318,7 @@ impl S3Server {
                 if let Some(h) = &mut ckh {
                     h.update(&buf[..n]);
                 }
+                crc64h.update(&buf[..n]);
                 file.write_all(&buf[..n])?;
             }
             file.flush()?;
@@ -253,6 +328,16 @@ impl S3Server {
         drop(file);
         if let Err(e) = res {
             let _ = fs::remove_file(&tmp);
+            if e.kind() == io::ErrorKind::UnexpectedEof
+                && e.to_string().contains("__wws_fault_stream__")
+            {
+                return Err(S3Error::new(
+                    400,
+                    "IncompleteBody",
+                    "The stream upload ended before the complete body was received.",
+                )
+                .with_res(bucket.to_string()));
+            }
             if e.kind() == io::ErrorKind::InvalidData {
                 return Err(S3Error::new(
                     400,
@@ -283,6 +368,7 @@ impl S3Server {
             tmp_path: tmp,
             md5_hex: hex::encode(md5h.finalize()),
             checksum_raw_b64: cksum_b64,
+            crc64ecma: crc64h.finalize(),
         })
     }
 
@@ -292,13 +378,93 @@ impl S3Server {
         key: &str,
         tmp: &PathBuf,
         meta: &ObjectMeta,
+        req: Option<&Request>,
     ) -> Result<(), S3Error> {
+        let tmp_md = fs::metadata(tmp).map_err(|e| map_fs_err(e, key))?;
+        let size = tmp_md.len();
+        for point in ["after_tmp_write", "before_commit"] {
+            if let Err(e) = self.apply_fault(req, point) {
+                let _ = fs::remove_file(tmp);
+                return Err(e.with_res(format!("/{bucket}/{key}")));
+            }
+        }
+        if let Err(e) = self.check_storage_quota(bucket, key, size) {
+            let _ = fs::remove_file(tmp);
+            return Err(e.with_res(format!("/{bucket}/{key}")));
+        }
+
+        let txn = crate::guard::ObjectTxn {
+            meta: meta.clone(),
+            size,
+            mtime_ns: crate::guard::file_mtime_ns(&tmp_md),
+            tmp_name: tmp
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default(),
+        };
+        self.write_txn(bucket, key, &txn)?;
+
         let dest = self.object_data_path(bucket, key);
         fs::rename(tmp, &dest).map_err(|e| {
             let _ = fs::remove_file(tmp);
+            let _ = fs::remove_file(self.txn_path(bucket, key));
             map_fs_err(e, key)
         })?;
-        self.write_object_meta(bucket, meta)
+
+        if let Err(e) = self.apply_fault(req, "after_data_rename") {
+            // Leave the journal in place: next object access rolls metadata forward
+            // to match the committed data bytes.
+            return Err(e.with_res(format!("/{bucket}/{key}")));
+        }
+        if let Err(e) = self.apply_fault(req, "meta_write") {
+            return Err(e.with_res(format!("/{bucket}/{key}")));
+        }
+        self.write_meta_direct(bucket, meta)?;
+        let _ = fs::remove_file(self.txn_path(bucket, key));
+        Ok(())
+    }
+
+    pub(crate) fn commit_with_prechecks(
+        &self,
+        bucket: &str,
+        key: &str,
+        tmp: &PathBuf,
+        meta: &ObjectMeta,
+        req: &Request,
+        res_path: &str,
+    ) -> Result<(), S3Error> {
+        let res: Result<(), S3Error> = (|| {
+            let _lk = self.lock_key(bucket, key)?;
+            let cur_meta = if self.object_data_path(bucket, key).is_file() {
+                Some(self.read_object_meta(bucket, key))
+            } else {
+                None
+            };
+            let feats = self.features_for(req);
+            if feats.forbid_overwrite_oss
+                && header_string(req, "x-oss-forbid-overwrite")
+                    .map(|v| v.eq_ignore_ascii_case("true"))
+                    .unwrap_or(false)
+                && cur_meta.is_some()
+            {
+                return Err(S3Error::new(
+                    409,
+                    "FileAlreadyExists",
+                    "The object you specified already exists and cannot be overwritten",
+                ));
+            }
+            eval_put_preconditions(req, cur_meta.as_ref())?;
+            self.commit_temp_object(bucket, key, tmp, meta, Some(req))
+        })();
+        if res.is_err() {
+            let _ = fs::remove_file(tmp);
+        }
+        res.map_err(|mut e| {
+            if e.resource.is_empty() {
+                e.resource = res_path.to_string();
+            }
+            e
+        })
     }
 
     pub(crate) fn get_or_head_object(
@@ -307,6 +473,7 @@ impl S3Server {
         bucket: &str,
         key: &str,
         head: bool,
+        identity: crate::policy::Identity,
     ) -> Result<http::Response<Body>, S3Error> {
         let res_path = format!("/{bucket}/{key}");
         self.ensure_bucket(bucket).map_err(|mut e| {
@@ -334,6 +501,7 @@ impl S3Server {
             None,
             None,
             None,
+            identity,
         )
     }
 
@@ -344,6 +512,7 @@ impl S3Server {
         key: &str,
         part_number: u32,
         head: bool,
+        identity: crate::policy::Identity,
     ) -> Result<http::Response<Body>, S3Error> {
         let res_path = format!("/{bucket}/{key}");
         self.ensure_bucket(bucket).map_err(|mut e| {
@@ -381,6 +550,7 @@ impl S3Server {
                 None,
                 None,
                 None,
+                identity,
             );
         }
         let pc = meta.part_sizes.len() as u32;
@@ -406,6 +576,7 @@ impl S3Server {
             Some((offset, plen)),
             Some(pc),
             meta.part_checksums.get(idx).cloned(),
+            identity,
         )
     }
 
@@ -413,8 +584,8 @@ impl S3Server {
     fn serve_object_range(
         &self,
         req: &Request,
-        _bucket: &str,
-        _key: &str,
+        bucket: &str,
+        key: &str,
         path: &PathBuf,
         size: u64,
         mtime: i64,
@@ -423,7 +594,9 @@ impl S3Server {
         part_slice: Option<(u64, u64)>,
         parts_count: Option<u32>,
         part_cksum: Option<String>,
+        identity: crate::policy::Identity,
     ) -> Result<http::Response<Body>, S3Error> {
+        let feats = self.features_for(req);
         let etag = if meta.etag.is_empty() {
             "d41d8cd98f00b204e9800998ecf8427e".to_string()
         } else {
@@ -431,59 +604,146 @@ impl S3Server {
         };
         let quoted_etag = format!("\"{etag}\"");
 
-        // Conditional headers per RFC 7232 precedence.
-        if let Some(im) = header_string(req, "if-match") {
-            if !etag_list_matches(&im, &quoted_etag) {
-                let mut r = S3Error::precondition_failed(
-                    "At least one of the pre-conditions you specified did not hold",
-                )
-                .to_response(head, "req");
-                insert_h(&mut r, "etag", &quoted_etag);
-                return Ok(r);
-            }
-        } else if let Some(ius) = header_string(req, "if-unmodified-since") {
-            if let Some(ts) = crate::parse_http_date_unix(&ius) {
-                if mtime > ts {
-                    let mut r = S3Error::precondition_failed(
-                        "At least one of the pre-conditions you specified did not hold",
-                    )
-                    .to_response(head, "req");
-                    insert_h(&mut r, "etag", &quoted_etag);
-                    return Ok(r);
-                }
-            }
-        }
-
-        let mut not_modified = false;
-        if let Some(inm) = header_string(req, "if-none-match") {
-            if etag_list_matches(&inm, &quoted_etag) {
-                not_modified = true;
-            }
-        } else if let Some(ims) = header_string(req, "if-modified-since") {
-            if let Some(ts) = crate::parse_http_date_unix(&ims) {
-                if mtime <= ts {
-                    not_modified = true;
-                }
-            }
-        }
-        if not_modified {
+        let precondition_resp = || {
+            let mut r = S3Error::precondition_failed(
+                "At least one of the pre-conditions you specified did not hold",
+            )
+            .to_response(head, "req");
+            insert_h(&mut r, "etag", &quoted_etag);
+            r
+        };
+        let ims_resp = || {
             let mut r = http::Response::builder()
                 .status(304)
                 .body(Body::empty())
                 .unwrap_or_else(|_| http::Response::new(Body::empty()));
             insert_h(&mut r, "etag", &quoted_etag);
             insert_h(&mut r, "last-modified", &http_date_from_unix(mtime));
-            return Ok(r);
+            r
+        };
+
+        if feats.conditional_oss_combine {
+            if let Some(im) = header_string(req, "if-match") {
+                if !etag_list_matches(&im, &quoted_etag) {
+                    return Ok(precondition_resp());
+                }
+            }
+            if let Some(ius) = header_string(req, "if-unmodified-since") {
+                if let Some(ts) = crate::parse_http_date_unix(&ius) {
+                    if mtime > ts {
+                        return Ok(precondition_resp());
+                    }
+                }
+            }
+            if let Some(inm) = header_string(req, "if-none-match") {
+                if etag_list_matches(&inm, &quoted_etag) {
+                    return Ok(ims_resp());
+                }
+            }
+            if let Some(ims) = header_string(req, "if-modified-since") {
+                if let Some(ts) = crate::parse_http_date_unix(&ims) {
+                    if mtime <= ts {
+                        return Ok(ims_resp());
+                    }
+                }
+            }
+        } else {
+            if let Some(im) = header_string(req, "if-match") {
+                if !etag_list_matches(&im, &quoted_etag) {
+                    return Ok(precondition_resp());
+                }
+            } else if let Some(ius) = header_string(req, "if-unmodified-since") {
+                if let Some(ts) = crate::parse_http_date_unix(&ius) {
+                    if mtime > ts {
+                        return Ok(precondition_resp());
+                    }
+                }
+            }
+            let mut not_modified = false;
+            if let Some(inm) = header_string(req, "if-none-match") {
+                if etag_list_matches(&inm, &quoted_etag) {
+                    not_modified = true;
+                }
+            } else if let Some(ims) = header_string(req, "if-modified-since") {
+                if let Some(ts) = crate::parse_http_date_unix(&ims) {
+                    if mtime <= ts {
+                        not_modified = true;
+                    }
+                }
+            }
+            if not_modified {
+                return Ok(ims_resp());
+            }
         }
 
         // Range applies on full object (when not slicing a specific part).
+        let mut range_hdr = header_string(req, "range");
+        if let (Some(_), Some(ir)) = (&range_hdr, header_string(req, "if-range")) {
+            let ir_t = ir.trim();
+            let ir_ok = if ir_t.starts_with('"') || ir_t.starts_with("W/") || ir_t == "*" {
+                ir_t == "*" || etag_list_matches(ir_t, &quoted_etag)
+            } else {
+                crate::parse_http_date_unix(ir_t)
+                    .map(|ts| mtime <= ts)
+                    .unwrap_or(false)
+            };
+            if !ir_ok {
+                range_hdr = None;
+            }
+        }
+
+        if part_slice.is_none() && feats.multi_range && range_hdr.is_some() {
+            let oss_multi = header_string(req, "x-oss-multi-range-behavior")
+                .map(|v| v.eq_ignore_ascii_case("multi-range"))
+                .unwrap_or(false);
+            if let Some(rh) = &range_hdr {
+                if rh.contains(',') {
+                    if feats.multi_range_header_gate && !oss_multi {
+                        range_hdr = None;
+                    } else {
+                        let ranges = match parse_multi_ranges(Some(rh.as_str()), size) {
+                            Ok(Some(rs)) if !rs.is_empty() => rs,
+                            _ => {
+                                range_hdr = None;
+                                Vec::new()
+                            }
+                        };
+                        if !ranges.is_empty() {
+                            if ranges.len() > 50 {
+                                return Err(S3Error::new(
+                                    400,
+                                    "InvalidRange",
+                                    "Multi-range requests support at most 50 ranges",
+                                ));
+                            }
+                            let mut mr = self.serve_multi_range(
+                                path,
+                                content_type_for_range(req, meta),
+                                &quoted_etag,
+                                mtime,
+                                size,
+                                &ranges,
+                                head,
+                            )?;
+                            if feats.crc64ecma_header {
+                                if let Some(crc) = meta.crc64ecma {
+                                    insert_h(&mut mr, "x-oss-hash-crc64ecma", &crc.to_string());
+                                }
+                            }
+                            return Ok(mr);
+                        }
+                    }
+                }
+            }
+        }
+
         let (status, start, len) = if let Some((off, plen)) = part_slice {
             (200u16, off, plen)
         } else {
-            match parse_range(header_string(req, "range").as_deref(), size) {
+            match parse_range(range_hdr.as_deref(), size) {
                 Ok(Some((s, l))) => (206, s, l),
                 Ok(None) => (200, 0, size),
-                Err(()) => {
+                Err(()) if feats.unsatisfiable_range_416 => {
                     let e = S3Error::new(
                         416,
                         "InvalidRange",
@@ -494,22 +754,47 @@ impl S3Server {
                     insert_h(&mut r, "content-range", &format!("bytes */{size}"));
                     return Ok(r);
                 }
+                Err(()) => (200, 0, size),
             }
         };
 
-        let ct_override = req
-            .query_param("response-content-type")
-            .map(|s| s.to_string());
-        let cc_override = req
-            .query_param("response-cache-control")
-            .map(|s| s.to_string());
-        let cd_override = req
-            .query_param("response-content-disposition")
-            .map(|s| s.to_string());
-        let cl_override = req
-            .query_param("response-content-language")
-            .map(|s| s.to_string());
-        let exp_override = req.query_param("response-expires").map(|s| s.to_string());
+        let allow_overrides = !(feats.response_overrides_200_only
+            && (status != 200 || identity == crate::policy::Identity::Anonymous));
+        let ct_override = if allow_overrides {
+            req.query_param("response-content-type")
+                .map(|s| s.to_string())
+        } else {
+            None
+        };
+        let cc_override = if allow_overrides {
+            req.query_param("response-cache-control")
+                .map(|s| s.to_string())
+        } else {
+            None
+        };
+        let cd_override = if allow_overrides {
+            req.query_param("response-content-disposition")
+                .map(|s| s.to_string())
+        } else {
+            None
+        };
+        let cl_override = if allow_overrides {
+            req.query_param("response-content-language")
+                .map(|s| s.to_string())
+        } else {
+            None
+        };
+        let exp_override = if allow_overrides {
+            req.query_param("response-expires").map(|s| s.to_string())
+        } else {
+            None
+        };
+        let ce_override = if allow_overrides {
+            req.query_param("response-content-encoding")
+                .map(|s| s.to_string())
+        } else {
+            None
+        };
 
         let content_type = ct_override.unwrap_or_else(|| meta.content_type.clone());
         let mut resp = http::Response::builder()
@@ -521,6 +806,21 @@ impl S3Server {
         insert_h(&mut resp, "etag", &quoted_etag);
         insert_h(&mut resp, "last-modified", &http_date_from_unix(mtime));
         insert_h(&mut resp, "accept-ranges", "bytes");
+        if head && !meta.tags.is_empty() {
+            insert_h(
+                &mut resp,
+                "x-amz-tagging-count",
+                &meta.tags.len().to_string(),
+            );
+        }
+        if let Some(exp) = self.lifecycle_expiration_header(bucket, key, mtime, &meta.tags) {
+            insert_h(&mut resp, "x-amz-expiration", &exp);
+        }
+        if feats.crc64ecma_header {
+            if let Some(crc) = meta.crc64ecma {
+                insert_h(&mut resp, "x-oss-hash-crc64ecma", &crc.to_string());
+            }
+        }
         if status == 206 && part_slice.is_none() {
             insert_h(
                 &mut resp,
@@ -539,7 +839,7 @@ impl S3Server {
         if let Some(v) = exp {
             insert_h(&mut resp, "expires", &v);
         }
-        let ce = meta.content_encoding.clone();
+        let ce = ce_override.or_else(|| meta.content_encoding.clone());
         if let Some(v) = ce {
             insert_h(&mut resp, "content-encoding", &v);
         }
@@ -551,8 +851,13 @@ impl S3Server {
         if let Some(v) = cl {
             insert_h(&mut resp, "content-language", &v);
         }
+        let meta_prefix = if feats.oss_vendor_headers {
+            "x-oss-meta-"
+        } else {
+            "x-amz-meta-"
+        };
         for (k, v) in &meta.user_metadata {
-            insert_h(&mut resp, &format!("x-amz-meta-{k}"), v);
+            insert_h(&mut resp, &format!("{meta_prefix}{k}"), v);
         }
 
         if let Some(pc_val) = &part_cksum {
@@ -599,6 +904,7 @@ impl S3Server {
         key: &str,
     ) -> Result<http::Response<Body>, S3Error> {
         self.ensure_bucket(bucket)?;
+        let _key_lock = self.lock_key(bucket, key)?;
         let path = self.object_data_path(bucket, key);
         if path.is_file() {
             if let Some(im) = header_string(req, "if-match") {
@@ -629,7 +935,16 @@ impl S3Server {
             e.resource = res_path.to_string();
             e
         })?;
-        let copy_source = header_string(req, "x-amz-copy-source").unwrap_or_default();
+        let feats = self.features_for(req);
+        let copy_source = header_string(req, "x-amz-copy-source")
+            .or_else(|| {
+                if feats.oss_copy_headers {
+                    header_string(req, "x-oss-copy-source")
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_default();
         let clean_src = copy_source.split('?').next().unwrap_or("");
         let decoded_src = percent_decode(clean_src.trim_start_matches('/'), false);
         let (src_bucket, src_key) = decoded_src.split_once('/').ok_or_else(|| {
@@ -654,19 +969,28 @@ impl S3Server {
         let src_md = fs::metadata(&src_path).map_err(|e| map_fs_err(e, res_path))?;
         let src_mtime = mtime_secs(&src_md);
 
-        if let Some(cim) = header_string(req, "x-amz-copy-source-if-match") {
+        let copy_hdr = |suffix: &str| -> Option<String> {
+            header_string(req, &format!("x-amz-copy-source-{suffix}")).or_else(|| {
+                if feats.oss_copy_headers {
+                    header_string(req, &format!("x-oss-copy-source-{suffix}"))
+                } else {
+                    None
+                }
+            })
+        };
+        if let Some(cim) = copy_hdr("if-match") {
             if !etag_list_matches(&cim, &src_quoted) {
                 return Err(S3Error::precondition_failed("Source precondition failed")
                     .with_res(res_path.to_string()));
             }
         }
-        if let Some(cinm) = header_string(req, "x-amz-copy-source-if-none-match") {
+        if let Some(cinm) = copy_hdr("if-none-match") {
             if etag_list_matches(&cinm, &src_quoted) {
                 return Err(S3Error::precondition_failed("Source precondition failed")
                     .with_res(res_path.to_string()));
             }
         }
-        if let Some(cims) = header_string(req, "x-amz-copy-source-if-modified-since") {
+        if let Some(cims) = copy_hdr("if-modified-since") {
             if let Some(ts) = crate::parse_http_date_unix(&cims) {
                 if src_mtime <= ts {
                     return Err(S3Error::precondition_failed("Source precondition failed")
@@ -674,7 +998,7 @@ impl S3Server {
                 }
             }
         }
-        if let Some(cius) = header_string(req, "x-amz-copy-source-if-unmodified-since") {
+        if let Some(cius) = copy_hdr("if-unmodified-since") {
             if let Some(ts) = crate::parse_http_date_unix(&cius) {
                 if src_mtime > ts {
                     return Err(S3Error::precondition_failed("Source precondition failed")
@@ -683,9 +1007,29 @@ impl S3Server {
             }
         }
 
-        let replace_meta = header_string(req, "x-amz-metadata-directive")
+        let dir_hdr = |name: &str, oss_name: &str| -> Option<String> {
+            header_string(req, name).or_else(|| {
+                if feats.oss_copy_headers {
+                    header_string(req, oss_name)
+                } else {
+                    None
+                }
+            })
+        };
+        let replace_meta = dir_hdr("x-amz-metadata-directive", "x-oss-metadata-directive")
             .map(|v| v.eq_ignore_ascii_case("REPLACE"))
             .unwrap_or(false);
+        let tag_directive_replace = dir_hdr("x-amz-tagging-directive", "x-oss-tagging-directive")
+            .map(|v| v.eq_ignore_ascii_case("REPLACE"))
+            .unwrap_or(false);
+        let copy_tags = if tag_directive_replace {
+            header_string(req, "x-amz-tagging")
+                .map(|raw| crate::tagging::parse_tagging_header(&raw))
+                .transpose()?
+                .unwrap_or_default()
+        } else {
+            src_meta.tags.clone()
+        };
 
         if src_bucket == dst_bucket && src_key == dst_key && !replace_meta {
             return Err(S3Error::new(400, "InvalidRequest", "This copy request is illegal because it is trying to copy an object to itself without changing the object's metadata, storage class, website redirect location or encryption attributes.").with_res(res_path.to_string()));
@@ -714,15 +1058,27 @@ impl S3Server {
                 part_checksums: Vec::new(),
                 checksum: None,
                 checksum_type: None,
+                tags: copy_tags.clone(),
+                crc64ecma: None,
             }
         } else {
             let mut m = src_meta.clone();
             m.key = dst_key.to_string();
             m.etag = tmp_data.md5_hex.clone();
             m.part_sizes = Vec::new();
+            m.tags = copy_tags;
+            m.crc64ecma = None;
             m
         };
-        self.commit_temp_object(dst_bucket, dst_key, &tmp_data.tmp_path, &meta)?;
+        {
+            let _lk = self.lock_key(dst_bucket, dst_key)?;
+            if let Err(e) =
+                self.commit_temp_object(dst_bucket, dst_key, &tmp_data.tmp_path, &meta, Some(req))
+            {
+                let _ = fs::remove_file(&tmp_data.tmp_path);
+                return Err(e);
+            }
+        }
 
         let mtime = unix_now();
         let xml = format!(
@@ -754,8 +1110,12 @@ pub(crate) fn insert_h(resp: &mut http::Response<Body>, name: &str, value: &str)
 pub(crate) fn etag_list_matches(list: &str, quoted_etag: &str) -> bool {
     let unquoted = quoted_etag.trim_matches('"');
     for part in list.split(',') {
-        let p = part.trim();
-        if p == "*" || p == quoted_etag || p.trim_matches('"') == unquoted {
+        let p_raw = part.trim();
+        if p_raw == "*" {
+            return true;
+        }
+        let p = p_raw.strip_prefix("W/").unwrap_or(p_raw);
+        if p == quoted_etag || p.trim_matches('"') == unquoted {
             return true;
         }
     }
@@ -798,39 +1158,265 @@ pub(crate) fn eval_put_preconditions(
     Ok(())
 }
 
-pub(crate) fn parse_range(header: Option<&str>, size: u64) -> Result<Option<(u64, u64)>, ()> {
-    let Some(h) = header else { return Ok(None) };
-    let Some(spec) = h.trim().strip_prefix("bytes=") else {
-        return Err(());
-    };
-    if spec.contains(',') {
-        return Err(());
-    }
-    let (a, b) = spec.split_once('-').ok_or(())?;
+enum ParsedRange {
+    Slice(u64, u64),
+    Unsatisfiable,
+    Malformed,
+}
+
+fn parse_single_range_spec(spec: &str, size: u64) -> ParsedRange {
     if size == 0 {
-        return Err(());
+        return ParsedRange::Unsatisfiable;
     }
-    if a.trim().is_empty() {
-        let suffix: u64 = b.trim().parse().map_err(|_| ())?;
+    let Some((a_raw, b_raw)) = spec.split_once('-') else {
+        return ParsedRange::Malformed;
+    };
+    let a = a_raw.trim();
+    let b = b_raw.trim();
+    if a.is_empty() && b.is_empty() {
+        return ParsedRange::Malformed;
+    }
+    if !a.bytes().all(|c| c.is_ascii_digit()) || !b.bytes().all(|c| c.is_ascii_digit()) {
+        return ParsedRange::Malformed;
+    }
+    if a.is_empty() {
+        let Ok(suffix) = b.parse::<u64>() else {
+            return ParsedRange::Malformed;
+        };
         if suffix == 0 {
-            return Err(());
+            return ParsedRange::Unsatisfiable;
         }
         let start = size.saturating_sub(suffix);
-        return Ok(Some((start, size - start)));
+        return ParsedRange::Slice(start, size - start);
     }
-    let start: u64 = a.trim().parse().map_err(|_| ())?;
+    let Ok(start) = a.parse::<u64>() else {
+        return ParsedRange::Malformed;
+    };
     if start >= size {
-        return Err(());
+        return ParsedRange::Unsatisfiable;
     }
-    let end_incl = if b.trim().is_empty() {
+    let end_incl = if b.is_empty() {
         size - 1
     } else {
-        b.trim().parse::<u64>().map_err(|_| ())?.min(size - 1)
+        match b.parse::<u64>() {
+            Ok(v) => v.min(size - 1),
+            Err(_) => return ParsedRange::Malformed,
+        }
     };
     if end_incl < start {
-        return Err(());
+        return ParsedRange::Malformed;
     }
-    Ok(Some((start, end_incl - start + 1)))
+    ParsedRange::Slice(start, end_incl - start + 1)
+}
+
+pub(crate) fn parse_range(header: Option<&str>, size: u64) -> Result<Option<(u64, u64)>, ()> {
+    let Some(h) = header else { return Ok(None) };
+    let ht = h.trim();
+    let Some(spec) = ht
+        .get(..6)
+        .filter(|p| p.eq_ignore_ascii_case("bytes="))
+        .map(|_| &ht[6..])
+    else {
+        return Ok(None);
+    };
+    if spec.contains(',') {
+        return Ok(None);
+    }
+    match parse_single_range_spec(spec, size) {
+        ParsedRange::Slice(s, l) => Ok(Some((s, l))),
+        ParsedRange::Unsatisfiable => Err(()),
+        ParsedRange::Malformed => Ok(None),
+    }
+}
+
+pub(crate) fn parse_multi_ranges(
+    header: Option<&str>,
+    size: u64,
+) -> Result<Option<Vec<(u64, u64)>>, ()> {
+    let Some(h) = header else { return Ok(None) };
+    let ht = h.trim();
+    let Some(spec) = ht
+        .get(..6)
+        .filter(|p| p.eq_ignore_ascii_case("bytes="))
+        .map(|_| &ht[6..])
+    else {
+        return Ok(None);
+    };
+    if !spec.contains(',') || size == 0 {
+        return Ok(None);
+    }
+    let mut out = Vec::new();
+    for part in spec.split(',') {
+        let p = part.trim();
+        if p.is_empty() {
+            return Ok(None);
+        }
+        match parse_single_range_spec(p, size) {
+            ParsedRange::Slice(s, l) => out.push((s, l)),
+            _ => return Ok(None),
+        }
+    }
+    Ok(Some(out))
+}
+
+fn content_type_for_range(req: &Request, meta: &ObjectMeta) -> String {
+    req.query_param("response-content-type")
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| meta.content_type.clone())
+}
+
+struct MultiRangeBody {
+    file: File,
+    parts: Vec<(u64, u64, Vec<u8>, Vec<u8>)>,
+    closing: Vec<u8>,
+    idx: usize,
+    phase: u8,
+    seg_pos: u64,
+    total_len: u64,
+}
+
+impl MultiRangeBody {
+    fn new(file: File, ranges: &[(u64, u64)], total_size: u64, ct: &str, boundary: &str) -> Self {
+        let mut parts = Vec::new();
+        let mut total_len = 0u64;
+        for &(s, l) in ranges {
+            let end_incl = s + l - 1;
+            let hdr = format!(
+                "--{boundary}\r\nContent-Type: {ct}\r\nContent-Range: bytes {s}-{end_incl}/{total_size}\r\n\r\n"
+            )
+            .into_bytes();
+            let tail = b"\r\n".to_vec();
+            total_len = total_len
+                .saturating_add(hdr.len() as u64)
+                .saturating_add(l)
+                .saturating_add(tail.len() as u64);
+            parts.push((s, l, hdr, tail));
+        }
+        let closing = format!("--{boundary}--\r\n").into_bytes();
+        total_len = total_len.saturating_add(closing.len() as u64);
+        Self {
+            file,
+            parts,
+            closing,
+            idx: 0,
+            phase: 0,
+            seg_pos: 0,
+            total_len,
+        }
+    }
+}
+
+impl Read for MultiRangeBody {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            if self.idx >= self.parts.len() {
+                if self.phase == 0 {
+                    self.phase = 1;
+                    self.seg_pos = 0;
+                }
+                if self.phase == 1 && (self.seg_pos as usize) < self.closing.len() {
+                    let n = (self.closing.len() - self.seg_pos as usize).min(buf.len());
+                    buf[..n].copy_from_slice(
+                        &self.closing[self.seg_pos as usize..self.seg_pos as usize + n],
+                    );
+                    self.seg_pos += n as u64;
+                    return Ok(n);
+                }
+                return Ok(0);
+            }
+            let (start, len, hdr, tail) = &self.parts[self.idx];
+            match self.phase {
+                0 => {
+                    if (self.seg_pos as usize) < hdr.len() {
+                        let n = (hdr.len() - self.seg_pos as usize).min(buf.len());
+                        buf[..n].copy_from_slice(
+                            &hdr[self.seg_pos as usize..self.seg_pos as usize + n],
+                        );
+                        self.seg_pos += n as u64;
+                        return Ok(n);
+                    }
+                    self.phase = 1;
+                    self.seg_pos = 0;
+                }
+                1 => {
+                    if self.seg_pos < *len {
+                        if self.seg_pos == 0 {
+                            self.file
+                                .seek(SeekFrom::Start(*start))
+                                .map_err(io::Error::other)?;
+                        }
+                        let want = (*len - self.seg_pos).min(buf.len() as u64) as usize;
+                        let n = self.file.read(&mut buf[..want])?;
+                        if n == 0 {
+                            return Err(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "object truncated during range read",
+                            ));
+                        }
+                        self.seg_pos += n as u64;
+                        return Ok(n);
+                    }
+                    self.phase = 2;
+                    self.seg_pos = 0;
+                }
+                _ => {
+                    if (self.seg_pos as usize) < tail.len() {
+                        let n = (tail.len() - self.seg_pos as usize).min(buf.len());
+                        buf[..n].copy_from_slice(
+                            &tail[self.seg_pos as usize..self.seg_pos as usize + n],
+                        );
+                        self.seg_pos += n as u64;
+                        return Ok(n);
+                    }
+                    self.idx += 1;
+                    self.phase = 0;
+                    self.seg_pos = 0;
+                }
+            }
+        }
+    }
+}
+
+impl S3Server {
+    fn serve_multi_range(
+        &self,
+        path: &PathBuf,
+        content_type: String,
+        quoted_etag: &str,
+        mtime: i64,
+        total_size: u64,
+        ranges: &[(u64, u64)],
+        head: bool,
+    ) -> Result<http::Response<Body>, S3Error> {
+        let boundary = format!("wws-s3-range-{}", crate::random_hex(12));
+        let file = File::open(path).map_err(|e| map_fs_err(e, "open"))?;
+        let body_reader = MultiRangeBody::new(file, ranges, total_size, &content_type, &boundary);
+        let content_len = body_reader.total_len;
+        let parts = http::Response::builder()
+            .status(206)
+            .header("etag", quoted_etag)
+            .header("last-modified", http_date_from_unix(mtime))
+            .header("accept-ranges", "bytes")
+            .header(
+                "content-type",
+                format!("multipart/byteranges; boundary={boundary}"),
+            )
+            .header("content-length", content_len.to_string())
+            .body(())
+            .map_err(|e| S3Error::new(500, "InternalError", &e.to_string()))?
+            .into_parts()
+            .0;
+        if head {
+            return Ok(http::Response::from_parts(parts, Body::empty()));
+        }
+        Ok(http::Response::from_parts(
+            parts,
+            Body::from_reader_with_len(body_reader, content_len),
+        ))
+    }
 }
 
 impl S3Server {
