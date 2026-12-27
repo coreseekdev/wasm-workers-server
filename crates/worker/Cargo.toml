@@ -29,3 +29,6 @@ tokio-postgres = { workspace = true }
 postgres-native-tls = { workspace = true }
 tokio-native-tls = { workspace = true }
 native-tls = { workspace = true }
+futures-util = { workspace = true }
+bytes = { workspace = true }
+url = { workspace = true }

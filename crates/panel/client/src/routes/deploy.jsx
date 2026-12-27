@@ -123,6 +123,10 @@ function LabAndDeploy() {
   const [reqPath, setReqPath] = useState('/test');
   const [reqBody, setReqBody] = useState('');
   const [reqHeaders, setReqHeaders] = useState('{}');
+  const [reqFile, setReqFile] = useState(null);
+  const [s3Prefix, setS3Prefix] = useState('/s3');
+  const [s3NativeInfo, setS3NativeInfo] = useState(null);
+  const [s3BridgeInfo, setS3BridgeInfo] = useState(null);
 
   const [secretName, setSecretName] = useState('PG_PASSWORD');
   const [secretValue, setSecretValue] = useState('');
@@ -209,6 +213,12 @@ function LabAndDeploy() {
       } else if (m.type === 'lab:seed-result') {
         setBusy(false);
         setStatusMsg('种子数据写入完成');
+      } else if (m.type === 'lab:bridge-started') {
+        setBusy(false);
+        setS3BridgeInfo((prev) => (prev ? { ...prev, running: true } : prev));
+        setStatusMsg('浏览器实验 S3（OPFS）已启动，HTTP 桥运行中');
+      } else if (m.type === 'lab:bridge-stopped') {
+        setS3BridgeInfo((prev) => (prev ? { ...prev, running: false } : prev));
       } else if (m.type === 'lab:run-result') {
         setBusy(false);
         setLabResult(m.result);
@@ -341,6 +351,66 @@ function LabAndDeploy() {
     sendLab({ type: 'lab:stop' });
   };
 
+  const enableNativeS3 = async () => {
+    setBusy(true);
+    try {
+      const r = await fetch('/_api/v1/s3/enable', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ prefix: s3Prefix }),
+      });
+      const d = await r.json();
+      if (!r.ok || d.ok === false) throw new Error(d?.error?.message || `HTTP ${r.status}`);
+      setS3NativeInfo(d);
+      await refreshManifest();
+      setStatusMsg(`原生 S3 已发布到 ${d.endpoint}`);
+    } catch (e) {
+      setStatusMsg('启用原生 S3 失败：' + e.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const enableLabS3Bridge = async () => {
+    setBusy(true);
+    try {
+      const r = await fetch('/_api/v1/s3/lab-bridge', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ prefix: s3Prefix }),
+      });
+      const d = await r.json();
+      if (!r.ok || d.ok === false) throw new Error(d?.error?.message || `HTTP ${r.status}`);
+      setS3BridgeInfo({ ...d, running: false });
+      if (!sendLab({
+        type: 'lab:bridge-start',
+        bridgeToken: d.bridge_token,
+        s3Env: d.env,
+        endpoint: d.endpoint,
+      })) {
+        setBusy(false);
+        return;
+      }
+      setStatusMsg('正在浏览器沙箱启动 S3（OPFS 持久化）...');
+    } catch (e) {
+      setBusy(false);
+      setStatusMsg('启动实验 S3 失败：' + e.message);
+    }
+  };
+
+  const stopLabS3Bridge = () => {
+    sendLab({ type: 'lab:bridge-stop' });
+  };
+
+  const toBase64 = (buf) => {
+    const bytes = new Uint8Array(buf);
+    let binary = '';
+    for (let i = 0; i < bytes.length; i += 0x8000) {
+      binary += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+    }
+    return btoa(binary);
+  };
+
   const runLabTest = async () => {
     const id = selectedRelease;
     if (!id) {
@@ -355,6 +425,15 @@ function LabAndDeploy() {
       const buf = await r.arrayBuffer();
       const env = JSON.parse(labEnvText || '{}');
       const headers = JSON.parse(reqHeaders || '{}');
+      let bodyBase64 = '';
+      let bodyText = reqBody;
+      if (reqFile) {
+        bodyBase64 = toBase64(await reqFile.arrayBuffer());
+        bodyText = '';
+        if (!Object.keys(headers).some((k) => k.toLowerCase() === 'content-type')) {
+          headers['content-type'] = reqFile.type || 'application/octet-stream';
+        }
+      }
       const sent = sendLab(
         {
           type: 'lab:run',
@@ -362,7 +441,7 @@ function LabAndDeploy() {
           wasmBytes: buf,
           env,
           vars: env,
-          request: { method: reqMethod, path: reqPath, headers, body: reqBody },
+          request: { method: reqMethod, path: reqPath, headers, body: bodyText, bodyBase64 },
           pattern,
           patterns: manifestRoutes.map((r) => r.pattern),
           timeoutMs: 30000,
@@ -617,6 +696,11 @@ function LabAndDeploy() {
           <label>Request Body</label>
           <textarea style={{ ...inputStyle, minHeight: 60 }} value={reqBody} onChange={(e) => setReqBody(e.target.value)} />
         </div>
+        <div style={{ marginTop: 8, display: 'flex', gap: 12, alignItems: 'center', flexWrap: 'wrap' }}>
+          <label>二进制/文件 Body（浏览器实验测试，优先级高于文本）</label>
+          <input type="file" onChange={(e) => setReqFile(e.target.files?.[0] || null)} />
+          {reqFile && <span style={{ fontSize: 12 }}>{reqFile.name} ({reqFile.size} B) <button onClick={() => setReqFile(null)}>清除</button></span>}
+        </div>
         <div style={{ display: 'flex', gap: 10, marginTop: 12 }}>
           <button style={btnPrimary} disabled={busy || !selectedRelease} onClick={runLabTest}>运行浏览器实验测试</button>
           <button style={btnSecondary} disabled={busy || !selectedRelease} onClick={runNativePreview}>在服务器原生 Wasmtime 预览</button>
@@ -636,6 +720,35 @@ function LabAndDeploy() {
             <pre style={preStyle}>
               {nativeResult.ok ? `HTTP ${nativeResult.status} (${nativeResult.elapsed_ms}ms)\n${nativeResult.body_text}` : JSON.stringify(nativeResult, null, 2)}
             </pre>
+          </div>
+        )}
+      </div>
+
+      <div style={cardStyle}>
+        <h3>S3 最小闭环（参考 Swift s3api + RustFS 语义，持久化走 WASI FS 接口）</h3>
+        <p style={{ fontSize: 12, color: '#64748b' }}>
+          内置 S3 Wasm Worker（源码 <code>crates/s3</code>），支持 Bucket CRUD、Put/Get/Head/Delete、Range、ETag(MD5/分片 MD5-of-MD5s)、ListObjectsV1/V2（prefix/delimiter/分页/encoding-type=url）、CopyObject、Multipart Upload、批量 DeleteObjects 和 SigV4（Header 签名与预签名 URL）鉴权。原生环境保存到本地 <code>.wws/data/s3</code>；浏览器实验保存到 OPFS。
+        </p>
+        <div style={{ display: 'flex', gap: 10, alignItems: 'end', flexWrap: 'wrap', marginBottom: 10 }}>
+          <div style={{ minWidth: 180 }}>
+            <label>S3 Endpoint 前缀</label>
+            <input style={inputStyle} value={s3Prefix} onChange={(e) => setS3Prefix(e.target.value)} />
+          </div>
+          <button style={btnPrimary} disabled={busy} onClick={enableNativeS3}>发布并启用原生 S3</button>
+          <button style={btnPrimary} disabled={busy || !labConnected} onClick={enableLabS3Bridge}>启动浏览器实验 S3（OPFS）</button>
+          <button style={btnSecondary} disabled={!s3BridgeInfo || !s3BridgeInfo.running} onClick={stopLabS3Bridge}>停止实验 S3 桥</button>
+        </div>
+        {s3NativeInfo && (
+          <div style={{ marginBottom: 10, fontSize: 12 }}>
+            <strong>原生 S3 端点</strong>：<code>{s3NativeInfo.endpoint}</code>
+            <div>AK: <code>{s3NativeInfo.access_key}</code> / SK: <code>{s3NativeInfo.secret_key}</code> / Region: <code>{s3NativeInfo.region}</code> / 数据目录: <code>{s3NativeInfo.host_data_dir}</code></div>
+            <div>规则: <code>{s3NativeInfo.patterns?.join(', ')}</code>（短哈希规则已写入 Manifest，可直接在浏览器/命令行通过 S3 客户端测试）</div>
+          </div>
+        )}
+        {s3BridgeInfo && (
+          <div style={{ fontSize: 12 }}>
+            <strong>浏览器实验 S3 状态</strong>：{s3BridgeInfo.running ? '运行中' : '已停止或未连接'} — 端点 <code>{s3BridgeInfo.endpoint}</code>（AK <code>{s3BridgeInfo.access_key}</code> / SK <code>{s3BridgeInfo.secret_key}</code>）
+            <div>后端存储：{s3BridgeInfo.backend}；外部 curl / aws CLI 直接请求 <code>{s3BridgeInfo.endpoint}</code> 会桥接到浏览器内 Wasm 执行并写入 OPFS。</div>
           </div>
         )}
       </div>

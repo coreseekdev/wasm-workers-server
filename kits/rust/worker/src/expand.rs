@@ -8,9 +8,12 @@ use syn::parse_macro_input;
 
 /// Expand the given input after processing by the macro
 pub fn expand_macro(attr: TokenStream, item: TokenStream) -> TokenStream {
+    let args: Args = parse_macro_input!(attr as Args);
+    if args.has_stream() {
+        return expand_stream_macro_with_args(&args, item);
+    }
     let handler_fn = parse_macro_input!(item as syn::ItemFn);
     let handler_fn_name = &handler_fn.sig.ident;
-    let args = parse_macro_input!(attr as Args);
 
     let mut call_arguments = vec![quote! { input.to_http_request() }];
 
@@ -51,6 +54,35 @@ pub fn expand_macro(attr: TokenStream, item: TokenStream) -> TokenStream {
             } else {
                 println!("{}", error)
             }
+        }
+
+        #handler_fn
+    };
+
+    TokenStream::from(main_fn)
+}
+
+pub fn expand_stream_macro(attr: TokenStream, item: TokenStream) -> TokenStream {
+    let args: Args = parse_macro_input!(attr as Args);
+    expand_stream_macro_with_args(&args, item)
+}
+
+fn expand_stream_macro_with_args(args: &Args, item: TokenStream) -> TokenStream {
+    let handler_fn = parse_macro_input!(item as syn::ItemFn);
+    let handler_fn_name = &handler_fn.sig.ident;
+
+    let mut call_arguments = vec![quote! { __req }];
+    if args.has_params() {
+        call_arguments.push(quote! { __params });
+    }
+
+    let main_fn = quote! {
+        fn main() {
+            let __req = wasm_workers_rs::web::Request::from_host();
+            let __params_map = __req.params().clone();
+            let __params = &__params_map;
+            let __result = #handler_fn_name(#(#call_arguments),*);
+            wasm_workers_rs::web::finish_response(__result);
         }
 
         #handler_fn

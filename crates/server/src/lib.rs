@@ -6,7 +6,9 @@ use errors::{Result, ServeError};
 
 mod handlers;
 mod lab_assets;
+mod lab_bridge;
 mod releases;
+mod s3_admin;
 
 use actix_web::body::{BoxBody, MessageBody};
 use actix_web::dev::{Server, ServiceRequest, ServiceResponse};
@@ -16,7 +18,6 @@ use actix_web::{
     App, HttpServer,
 };
 use handlers::worker::handle_worker;
-use lab_assets::lab_service;
 use releases::{config_release_handlers, ReleaseContext};
 use std::{path::PathBuf, sync::Arc, sync::RwLock};
 use wws_api_manage::config_manage_api_handlers;
@@ -193,6 +194,7 @@ pub async fn serve(serve_options: ServeOptions) -> Result<Server> {
                 .configure(config_panel_handlers)
                 .configure(config_manage_api_handlers)
                 .configure(config_release_handlers)
+                .configure(s3_admin::config_s3_handlers)
         })
         .listen(l4_admin)
         .map_err(|_| ServeError::InitializeServerError)?;
@@ -203,10 +205,17 @@ pub async fn serve(serve_options: ServeOptions) -> Result<Server> {
             None => admin_http,
         };
 
-        let lab_http = HttpServer::new(|| {
+        let bridge_st = lab_bridge::bridge_state();
+        let lab_http = HttpServer::new(move || {
+            let st = bridge_st.clone();
             App::new()
                 .wrap(middleware::Logger::default())
-                .default_service(web::to(lab_service))
+                .default_service(web::to(
+                    move |req: actix_web::HttpRequest, payload: web::Payload| {
+                        let st = st.clone();
+                        async move { lab_bridge::lab_dispatch(st, req, payload).await }
+                    },
+                ))
         })
         .listen(l4_lab)
         .map_err(|_| ServeError::InitializeServerError)?;

@@ -29,10 +29,9 @@ const vkClientOut = new Map();
 const sessions = new Map();
 let nextSessionId = 1;
 
-let ctrl = null;
-let reqU8 = null;
-let resU8 = null;
-let bridgePort = null;
+const bridgePorts = new Set();
+const httpSessions = new Map();
+let nextHttpSession = 1;
 
 function pushLog(line) {
   vkLogs.push(line);
@@ -472,10 +471,140 @@ async function handleDbRequest(req) {
   }
 }
 
-async function brokerCallLoop() {
-  if (!bridgePort) return;
-  bridgePort.onmessage = async (ev) => {
-    if (!ev.data || ev.data.type !== 'call' || !ctrl) return;
+
+const httpDecoder = new TextDecoder();
+const httpEncoder = new TextEncoder();
+
+function withTimeout(promise, ms) {
+  let timer = null;
+  const t = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`http bridge timeout after ${ms}ms`)), ms);
+  });
+  return Promise.race([promise, t]).finally(() => clearTimeout(timer));
+}
+
+async function handleHttpClientCall(httpCtrl, httpMetaU8, httpDataU8) {
+  if (!httpCtrl || !httpMetaU8 || !httpDataU8) return;
+  const metaLen = Atomics.load(httpCtrl, 1);
+  const dataLen = Atomics.load(httpCtrl, 2);
+  let req = {};
+  try {
+    req = JSON.parse(httpDecoder.decode(httpMetaU8.slice(0, metaLen)));
+  } catch {
+    req = { op: '' };
+  }
+  let ret = -1;
+  let metaOut = new Uint8Array(0);
+  try {
+    const op = req.op;
+    if (op === 'client_begin') {
+      const h = Array.isArray(req.headers)
+        ? req.headers.filter((p) => Array.isArray(p) && p.length >= 2).map((p) => [String(p[0]), String(p[1])])
+        : [];
+      const method = String(req.method || 'GET').toUpperCase();
+      // Browser Chrome rejects ReadableStream upload bodies on plain HTTP/1.1 with
+      // ERR_ALPN_NEGOTIATION_FAILED, so request chunks are assembled into a Blob at
+      // client_finish (response body still streams via resp.body.getReader()).
+      const id = nextHttpSession++;
+      httpSessions.set(id, { method, url: String(req.url), headers: h, chunks: [], size: 0, writer: null, respPromise: null, reader: null, leftover: null });
+      ret = id;
+    } else if (op === 'client_write') {
+      const sess = httpSessions.get(req.handle | 0);
+      if (sess && dataLen >= 0) {
+        const chunk = httpDataU8.slice(0, Math.min(dataLen, httpDataU8.length));
+        if (sess.size + chunk.length > 256 * 1024 * 1024) {
+          throw new Error('browser outbound http buffered upload exceeds 256 MiB limit');
+        }
+        if (chunk.length > 0) sess.chunks.push(chunk);
+        sess.size += chunk.length;
+        ret = chunk.length;
+      }
+    } else if (op === 'client_finish') {
+      const sess = httpSessions.get(req.handle | 0);
+      if (sess) {
+        if (!sess.respPromise) {
+          const fetchOpts = { method: sess.method, headers: sess.headers };
+          if (sess.method !== 'GET' && sess.method !== 'HEAD') {
+            fetchOpts.body = new Blob(sess.chunks);
+          }
+          sess.chunks = [];
+          sess.respPromise = fetch(sess.url, fetchOpts);
+          sess.respPromise.catch(() => {});
+        }
+        const resp = await withTimeout(sess.respPromise, 55000);
+        const hdrs = [];
+        resp.headers.forEach((v, k) => { hdrs.push([k, v]); });
+        sess.headersMeta = { status: resp.status, headers: hdrs };
+        sess.reader = resp.body ? resp.body.getReader() : null;
+        metaOut = httpEncoder.encode(JSON.stringify(sess.headersMeta));
+        ret = resp.status;
+      }
+    } else if (op === 'client_read') {
+      const sess = httpSessions.get(req.handle | 0);
+      if (sess) {
+        const max = Math.min(Math.max(0, req.max | 0), httpDataU8.length);
+        let outBytes = null;
+        if (sess.leftover && sess.leftover.length > 0) {
+          const n = Math.min(max, sess.leftover.length);
+          outBytes = sess.leftover.subarray(0, n).slice();
+          sess.leftover = sess.leftover.subarray(n);
+        } else if (sess.reader) {
+          while (outBytes === null) {
+            const { done, value } = await withTimeout(sess.reader.read(), 55000);
+            if (done) { ret = 0; break; }
+            if (value && value.byteLength > 0) {
+              const n = Math.min(max, value.byteLength);
+              outBytes = value.slice(0, n);
+              if (value.byteLength > n) sess.leftover = value.slice(n);
+              break;
+            }
+          }
+        } else {
+          ret = 0;
+        }
+        if (outBytes !== null && ret !== 0) {
+          httpDataU8.set(outBytes, 0);
+          ret = outBytes.length;
+        }
+      }
+    } else if (op === 'client_close') {
+      const sess = httpSessions.get(req.handle | 0);
+      if (sess) {
+        if (sess.respPromise) sess.respPromise.then((r) => r.body?.cancel().catch(() => {})).catch(() => {});
+        if (sess.reader) {
+          try { sess.reader.cancel().catch(() => {}); } catch {}
+        }
+        httpSessions.delete(req.handle | 0);
+      }
+      ret = 1;
+    }
+  } catch (e) {
+    ret = -1;
+    metaOut = httpEncoder.encode(JSON.stringify({ error: String(e?.message || e) }));
+  }
+  if (metaOut.length > httpMetaU8.length) metaOut = new Uint8Array(0);
+  if (metaOut.length > 0) httpMetaU8.set(metaOut, 0);
+  Atomics.store(httpCtrl, 3, ret);
+  Atomics.store(httpCtrl, 4, metaOut.length);
+  Atomics.store(httpCtrl, 0, 1);
+  Atomics.notify(httpCtrl, 0);
+}
+
+function registerBridgePort(port, m) {
+  const ctrl = new Int32Array(m.ctrlBuf);
+  const reqU8 = new Uint8Array(m.reqBuf);
+  const resU8 = new Uint8Array(m.resBuf);
+  const httpCtrl = m.httpCtrlBuf ? new Int32Array(m.httpCtrlBuf) : null;
+  const httpMetaU8 = m.httpMetaBuf ? new Uint8Array(m.httpMetaBuf) : null;
+  const httpDataU8 = m.httpDataBuf ? new Uint8Array(m.httpDataBuf) : null;
+  bridgePorts.add(port);
+  port.onmessage = async (ev) => {
+    const d = ev.data || {};
+    if (d.type === 'http_call') {
+      await handleHttpClientCall(httpCtrl, httpMetaU8, httpDataU8);
+      return;
+    }
+    if (d.type !== 'call') return;
     const len = Atomics.load(ctrl, 2);
     let out;
     try {
@@ -494,7 +623,7 @@ async function brokerCallLoop() {
     Atomics.store(ctrl, 0, 1);
     Atomics.notify(ctrl, 0);
   };
-  bridgePort.start();
+  port.start();
 }
 
 self.onmessage = async (ev) => {
@@ -505,12 +634,10 @@ self.onmessage = async (ev) => {
 
   try {
     if (m.type === 'attach') {
-      ctrl = new Int32Array(m.ctrlBuf);
-      reqU8 = new Uint8Array(m.reqBuf);
-      resU8 = new Uint8Array(m.resBuf);
-      bridgePort = m.port;
+      if (m.port && m.ctrlBuf) {
+        registerBridgePort(m.port, m);
+      }
       if (m.services) applyServices(m.services);
-      await brokerCallLoop();
       reply({ type: 'attached', ok: true });
       return;
     }

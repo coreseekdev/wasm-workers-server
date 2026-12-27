@@ -10,7 +10,9 @@ const LAB_MAIN_JS: &str = include_str!("lab/lab-main.js");
 const BROKER_JS: &str = include_str!("lab/broker-worker.js");
 const GUEST_JS: &str = include_str!("lab/guest-worker.js");
 const WASI_JS: &str = include_str!("lab/wasi-p1.js");
+const FS_WORKER_JS: &str = include_str!("lab/fs-worker.js");
 const VALKEY_WASM: &[u8] = include_bytes!("../../../vendor/valkey-wasm/prebuilt/valkey.wasm");
+const S3_WASM: &[u8] = include_bytes!("../../../vendor/s3/prebuilt/s3.wasm");
 
 fn content_type_for(name: &str) -> &'static str {
     if name.ends_with(".html") {
@@ -35,7 +37,7 @@ fn respond_with_headers(req: HttpRequest, content_type: &str, body: Vec<u8>) -> 
     builder.insert_header(("Cache-Control", "no-store"));
     builder.insert_header((
         "Content-Security-Policy",
-        "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; connect-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'",
+        "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; connect-src 'self' http://127.0.0.1:* http://localhost:* https:; img-src 'self' data:; style-src 'self' 'unsafe-inline'",
     ));
     let _ = &req;
     builder.body(body)
@@ -92,9 +94,17 @@ pub async fn lab_service(req: HttpRequest) -> HttpResponse {
                 WASI_JS.as_bytes().to_vec(),
             )
         }
+        "fs-worker.js" => {
+            return respond_with_headers(
+                req,
+                "text/javascript; charset=utf-8",
+                FS_WORKER_JS.as_bytes().to_vec(),
+            )
+        }
         "valkey.wasm" => {
             return respond_with_headers(req, "application/wasm", VALKEY_WASM.to_vec())
         }
+        "s3.wasm" => return respond_with_headers(req, "application/wasm", S3_WASM.to_vec()),
         _ => {}
     }
 

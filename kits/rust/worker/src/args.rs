@@ -18,6 +18,10 @@ impl Args {
     pub fn has_params(&self) -> bool {
         self.idents.iter().any(|i| *i == "params")
     }
+
+    pub fn has_stream(&self) -> bool {
+        self.idents.iter().any(|i| *i == "stream")
+    }
 }
 
 impl Parse for Args {

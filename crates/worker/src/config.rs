@@ -95,6 +95,17 @@ pub struct Config {
     /// Optional execution resource limits.
     #[serde(default)]
     pub limits: LimitsConfig,
+    /// Optional sandboxed `/data` directory configuration.
+    #[serde(default)]
+    pub storage: StorageConfig,
+}
+
+#[derive(Deserialize, Clone, Default)]
+#[serde(default)]
+pub struct StorageConfig {
+    /// Subdirectory name under `<project_root>/.wws/data/` for the persistent `/data`
+    /// preopen. Defaults to the worker `name` (or wasm file stem when unnamed).
+    pub data_dir: Option<String>,
 }
 
 #[derive(Deserialize, Clone)]
@@ -104,6 +115,7 @@ pub struct LimitsConfig {
     pub max_memory_bytes: usize,
     pub max_output_bytes: usize,
     pub max_fuel: u64,
+    pub max_request_bytes: usize,
 }
 
 impl Default for LimitsConfig {
@@ -113,6 +125,7 @@ impl Default for LimitsConfig {
             max_memory_bytes: 256 * 1024 * 1024,
             max_output_bytes: 8 * 1024 * 1024,
             max_fuel: 50_000_000_000,
+            max_request_bytes: 1024 * 1024 * 1024,
         }
     }
 }

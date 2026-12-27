@@ -23,3 +23,6 @@ wws-config = { workspace = true }
 wasmparser = { workspace = true }
 base64 = "0.23.1"
 sha256 = "1.6.0"
+futures-util = { workspace = true }
+bytes = { workspace = true }
+url = { workspace = true }

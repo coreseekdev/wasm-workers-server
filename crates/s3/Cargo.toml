@@ -1,0 +1,24 @@
+[package]
+name = "wws-s3"
+description = "Minimal S3-compatible storage worker persisting via the WASI filesystem interface"
+version = { workspace = true }
+edition = { workspace = true }
+license = "Apache-2.0"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "wws-s3"
+path = "src/main.rs"
+
+[dependencies]
+wasm-workers-rs = { path = "../../kits/rust" }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+hmac = "0.12"
+sha1 = "0.10"
+sha2 = "0.10"
+md-5 = "0.10"
+hex = "0.4"
+base64 = "0.23.1"

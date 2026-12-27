@@ -123,9 +123,7 @@ fn conn_to_toml(c: &ConnectionConfig) -> toml::Value {
 fn build_config_toml(req: &UploadRequest) -> Result<String, String> {
     let slug = slugify(&req.name);
     let mut root = if let Some(custom) = &req.config_toml {
-        custom
-            .parse::<toml::Value>()
-            .map_err(|e| format!("invalid config_toml: {e}"))?
+        toml::from_str::<toml::Value>(custom).map_err(|e| format!("invalid config_toml: {e}"))?
     } else {
         toml::Value::Table(toml::map::Map::new())
     };
@@ -138,11 +136,15 @@ fn build_config_toml(req: &UploadRequest) -> Result<String, String> {
         .or_insert_with(|| toml::Value::String("1".into()));
 
     if !req.vars.is_empty() {
-        let mut vt = toml::map::Map::new();
+        let vars_val = table
+            .entry("vars".to_string())
+            .or_insert_with(|| toml::Value::Table(toml::map::Map::new()));
+        let vt = vars_val
+            .as_table_mut()
+            .ok_or_else(|| "vars in config_toml must be a TOML table".to_string())?;
         for (k, v) in &req.vars {
             vt.insert(k.clone(), toml::Value::String(v.clone()));
         }
-        table.insert("vars".into(), toml::Value::Table(vt));
     }
 
     if !req.connections.is_empty() {
@@ -867,4 +869,33 @@ pub fn config_release_handlers(cfg: &mut ServiceConfig) {
         .service(set_secret)
         .service(delete_secret)
         .service(secret_status_query);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn custom_config_toml_parses_as_document_and_merges_vars() {
+        let mut vars = HashMap::new();
+        vars.insert("EXTRA_VAR".to_string(), "yes".to_string());
+        let req = UploadRequest {
+            name: "custom-worker".to_string(),
+            wasm_base64: String::new(),
+            sha256: None,
+            vars,
+            connections: HashMap::new(),
+            config_toml: Some(
+                "[storage]\ndata_dir = \"custom-data\"\n\n[limits]\nrequest_timeout_ms = 45000\n\n[vars]\nAPP_ENV = \"test\"\n"
+                    .to_string(),
+            ),
+        };
+        let toml_text = build_config_toml(&req).expect("custom config_toml must parse");
+        let cfg: WorkerConfig = toml::from_str(&toml_text).expect("valid WorkerConfig schema");
+        assert_eq!(cfg.name.as_deref(), Some("custom-worker"));
+        assert_eq!(cfg.storage.data_dir.as_deref(), Some("custom-data"));
+        assert_eq!(cfg.limits.request_timeout_ms, 45_000);
+        assert_eq!(cfg.vars.get("APP_ENV").map(String::as_str), Some("test"));
+        assert_eq!(cfg.vars.get("EXTRA_VAR").map(String::as_str), Some("yes"));
+    }
 }
